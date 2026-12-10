@@ -94,7 +94,7 @@ static void jp_skip(JP p[static 1], int depth) { /* skip a balanced {..} or [..]
     while (p->i < p->n) {
         char c = p->s[p->i++];
         if (c == '"' || c == '\'') {
-            while (p->i < p->n && p->s[p->i] != c) p->i++;
+            while (p->i < p->n && p->s[p->i] != c) p->i += p->s[p->i] == '\\' && p->i + 1 < p->n ? 2 : 1; /* escapes, as jp_atom */
             if (p->i < p->n) p->i++;
         } else if (c == '{' || c == '[') d++;
         else if ((c == '}' || c == ']') && --d <= 0) return;
@@ -107,6 +107,7 @@ static void yaml(Str s) {
     Str stack[16];
     unsigned ind[16];
     int sp = 0;
+    unsigned deep = 0; /* indent of a nesting level past the stack (0 = none) */
     size_t i = 0;
     while (i < s.n) {
         const char *nl = memchr(s.p + i, '\n', s.n - i);
@@ -125,19 +126,32 @@ static void yaml(Str s) {
             else if (t.p[k] == '#' && k && is_sp(t.p[k - 1])) { t.n = k; break; }
         }
         t = str_trim(t);
-        const char *c = memchr(t.p, ':', t.n);
+        const char *c = nullptr; /* ':' outside quotes: a quoted key may hold one */
+        char qq = 0;
+        for (size_t k = 0; k < t.n; k++) {
+            if (qq) { if (t.p[k] == '\\' && qq == '"') k++; else if (t.p[k] == qq) qq = 0; }
+            else if (t.p[k] == '"' || t.p[k] == '\'') qq = t.p[k];
+            else if (t.p[k] == ':') { c = t.p + k; break; }
+        }
         if (!c) continue;
         while (sp > 0 && ind[sp - 1] >= in) sp--;
+        if (sp < 16) deep = 0;
+        else if (deep && in > deep) continue; /* below a level the stack could not hold: no known prefix */
         Str k = dg_unquote((Str){.p = t.p, .n = (size_t)(c - t.p)}, true);
         Str v = str_trim((Str){.p = c + 1, .n = t.n - (size_t)(c - t.p) - 1});
         Str pre = sp ? stack[sp - 1] : (Str){};
         Str full = join(pre, k);
         if (!v.n) {
             if (sp < 16) stack[sp] = full, ind[sp] = in, sp++;
+            else deep = in;
         } else if (v.p[0] == '{') {
             JP p = {.s = v.p, .n = v.n};
             jp_obj(&p, full, 1);
-        } else kv_put(full, dg_unquote(v, true));
+        } else {
+            Str val = dg_unquote(v, true);
+            if (!pre.n && str_eq(k, S("title"))) cur.title = val; /* the front-matter title mmd.c draws */
+            kv_put(full, val);
+        }
     }
 }
 
@@ -200,9 +214,12 @@ static bool appearance_ok(Str key, Str v) {
 
 /* theme or look as mermaid resolves it: the diagram's section first, then the top level */
 static Str appearance(Str key) {
-    char k[48];
-    int kn = snprintf(k, sizeof k, "%.*s.%.*s", (int)cur_sect.n, cur_sect.p, (int)key.n, key.p);
-    Str v = cur_sect.n && kn > 0 && (size_t)kn < sizeof k ? dcfg_get_str((Str){.p = k, .n = (size_t)kn}) : (Str){};
+    Str v = {};
+    if (cur_sect.n) { /* cur_sect.p may be nullptr: %.*s must not see it */
+        char k[48];
+        int kn = snprintf(k, sizeof k, "%.*s.%.*s", (int)cur_sect.n, cur_sect.p, (int)key.n, key.p);
+        if (kn > 0 && (size_t)kn < sizeof k) v = dcfg_get_str((Str){.p = k, .n = (size_t)kn});
+    }
     if (appearance_ok(key, v)) return v;
     v = dcfg_get_str(key);
     return appearance_ok(key, v) ? v : (Str){};
@@ -287,7 +304,7 @@ void dcfg_end(void) {
     cur = (DCfg){}, cur_a = nullptr, cur_cap = 0, cur_sect = (Str){}, cur_memo = nullptr;
     own_theme = derive = eng_tried = eng_user = user_vars = false, eng = eng_base = nullptr;
 }
-const DCfg *dcfg_cur(void) { return &cur; }
+Str dcfg_title(void) { return cur.title; }
 
 Str dcfg_get_str(Str key) {
     for (size_t i = cur.n; i-- > 0;)
@@ -434,8 +451,9 @@ Str dcfg_tv(const char var[static 1]) {
 
 Str dcfg_theme_var(const char var[static 1]) {
     Str k = {.p = var, .n = strlen(var)}, user = user_tv(k);
+    bool on = engine(); /* first: eng_user is only settled by engine(), as in dcfg_tv */
     if (user.n && !eng_user) return css_safe(user);
-    return css_safe(mtheme_get(engine() ? eng : mtheme_preset(eng_id), k));
+    return css_safe(mtheme_get(on ? eng : mtheme_preset(eng_id), k));
 }
 
 Str dcfg_preset_var(const char var[static 1]) {
@@ -444,12 +462,13 @@ Str dcfg_preset_var(const char var[static 1]) {
 
 bool dcfg_dark(void) { return str_eq(dcfg_theme_var("darkMode"), S("true")); }
 
-/* NUL-terminated copy of v that outlives the call (eight live at once), or def when v is empty or long */
-static const char *ring_str(Str v, const char def[static 1]) {
-    static thread_local char ring[8][208];
-    static thread_local unsigned slot;
-    if (!v.n || v.n >= sizeof ring[0]) return def;
-    char *o = ring[slot++ % countof(ring)];
+/* NUL-terminated copy of v in the render arena: outlives the call for the whole render (callers
+ * keep one string per series and draw the legend later), or def when v is empty; on OOM the arena
+ * oom flag is set (by the failed allocation) and def is returned */
+static const char *arena_cstr(Str v, const char def[static 1]) {
+    if (!v.n || !cur_a) return def;
+    char *o = ANEW(cur_a, char, v.n + 1);
+    if (!o) return def;
     memcpy(o, v.p, v.n);
     o[v.n] = 0;
     return o;
@@ -459,7 +478,7 @@ const char *dcfg_pal(const char prefix[static 1], size_t i, const char def[stati
     if (!themed()) return def;
     char var[48];
     snprintf(var, sizeof var, "%s%zu", prefix, i);
-    return ring_str(dcfg_tv(var), def);
+    return arena_cstr(dcfg_tv(var), def);
 }
 
 const char *dcfg_list(const char var[static 1], size_t i, const char def[static 1]) {
@@ -472,7 +491,7 @@ const char *dcfg_list(const char var[static 1], size_t i, const char def[static 
     size_t b = 0;
     for (size_t k = 0; k < i; k++) b = (size_t)((const char *)memchr(v.p + b, ',', v.n - b) - v.p) + 1;
     const char *c = memchr(v.p + b, ',', v.n - b);
-    return ring_str(str_trim((Str){.p = v.p + b, .n = (c ? (size_t)(c - v.p) : v.n) - b}), def);
+    return arena_cstr(str_trim((Str){.p = v.p + b, .n = (c ? (size_t)(c - v.p) : v.n) - b}), def);
 }
 
 bool dcfg_neo(void) {

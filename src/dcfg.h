@@ -9,6 +9,7 @@ typedef struct DCfg {
     size_t n;
     DKV *kv;
     Str acc_title, acc_descr;
+    Str title; /* top-level front-matter title: */
 } DCfg;
 
 /* the last theme a mmd_context had the engine derive from themeVariables, kept across its renders:
@@ -29,6 +30,7 @@ typedef struct DThemeMemo {
  * win over -t), AUTO lets the source decide. memo (nullable) is the context's derived theme. */
 void dcfg_begin(Arena a[static 1], size_t n, const char src[static n], size_t off, Str sect, int api,
                 DThemeMemo *memo);
+Str dcfg_title(void); /* top-level front-matter title, or empty */
 void dcfg_end(void);
 int dcfg_theme(void);           /* MMD_THEME_* in effect: the caller's, else the source's, else AUTO */
 /* the renderer draws the named theme itself (flowchart): dcfg_tv then reports only what the
@@ -47,7 +49,6 @@ bool dcfg_dark(void); /* the theme in effect's darkMode */
 const char *dcfg_pal(const char prefix[static 1], size_t i, const char def[static 1]);
 /* i-th (mod count) item of a comma-separated colour list, e.g. xyChart.plotColorPalette, else def */
 const char *dcfg_list(const char var[static 1], size_t i, const char def[static 1]);
-const DCfg *dcfg_cur(void);
 Str dcfg_get(const char key[static 1]);         /* last match, or empty; "themeVariables.x" etc. */
 Str dcfg_get_str(Str key);                      /* same, for a key whose length is known: dcfg_get_str(S("x")) */
 double dcfg_num(const char key[static 1], double def); /* bounded number, optional "px" suffix */

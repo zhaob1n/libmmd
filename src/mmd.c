@@ -37,7 +37,7 @@ void mmd_buffer_free(mmd_buffer *buf) {
 
 /* skip frontmatter, directives, blank lines and comments; return offset of diagram keyword.
  * Config keys in them are dcfg_begin()'s. */
-static size_t preamble(Str src, Str title[static 1]) {
+static size_t preamble(Str src) {
     size_t i = 0;
     if (src.n >= 3 && memcmp(src.p, "\xEF\xBB\xBF", 3) == 0) i = 3;
     size_t save = i;
@@ -47,13 +47,7 @@ static size_t preamble(Str src, Str title[static 1]) {
     if (str_eq(str_trim(line), S("---"))) {
         bool closed = false;
         while (next_line(src, &i, &line)) {
-            Str t = str_trim(line);
-            if (str_eq(t, S("---"))) { closed = true; break; }
-            if (line.n && !is_sp(line.p[0]) && str_starts(t, S("title:"))) {
-                Str v = str_trim((Str){.p = t.p + 6, .n = t.n - 6});
-                if (v.n >= 2 && (v.p[0] == '"' || v.p[0] == '\'') && v.p[v.n - 1] == v.p[0]) v.p++, v.n -= 2;
-                *title = v;
-            }
+            if (str_eq(str_trim(line), S("---"))) { closed = true; break; }
         }
         if (!closed) i = save;
     } else i = save;
@@ -96,8 +90,7 @@ static void set_err(mmd_error *err, mmd_status st, size_t n, const char *src, si
 static mmd_status render_c(Arena ap[static 1], Buf bp[static 1], DThemeMemo *memo, size_t n, const char *src,
                            const mmd_options *opt, mmd_error *err) {
     if (n > (size_t)1 << 30) { set_err(err, MMD_ERR_LIMIT, n, src, 0, nullptr); return MMD_ERR_LIMIT; }
-    Str title = {};
-    size_t off = preamble((Str){.p = src, .n = n}, &title);
+    size_t off = preamble((Str){.p = src, .n = n});
     double fs = opt && opt->font_size > 0 ? opt->font_size : 16;
     if (off >= n) { set_err(err, MMD_ERR_EMPTY, n, src, 0, nullptr); return MMD_ERR_EMPTY; }
     size_t k = off;
@@ -116,6 +109,7 @@ static mmd_status render_c(Arena ap[static 1], Buf bp[static 1], DThemeMemo *mem
     /* %%{init}%% / frontmatter keys + accTitle/accDescr, all diagram kinds */
     const Diag dg = diag_lookup(kw);
     dcfg_begin(&arena, n, src, off, dg.sect, opt ? opt->theme : MMD_THEME_AUTO, memo);
+    Str title = dcfg_title(); /* the front-matter title, as yaml() read it */
     bool af = str_eq(kw, S("agentflow-beta"));
     if (str_eq(kw, S("graph")) || str_eq(kw, S("flowchart")) || str_eq(kw, S("flowchart-elk")) || str_eq(kw, S("swimlane-beta")) || af) {
         int theme = dcfg_theme();
