@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "dgraph.h"
+#include "sort.h"
 #include "dcfg.h"
 #include "icons.h"
 #include "diagrams.h"
@@ -18,7 +19,7 @@
 enum : uint8_t { M_DEF, M_SQ, M_RND, M_CIR, M_BANG, M_CLOUD, M_HEX };
 typedef struct MNode {
     Str label, icon, cls;
-    uint32_t parent, first, next, depth, sec;
+    uint32_t parent, first, last, next, depth, sec;
     uint8_t shape;
     int8_t side;
     double w, h, x, y, sub; /* sub: subtree height */
@@ -33,6 +34,7 @@ constexpr char SECI[][8] = {"#ababff", "#d0b9ff", "#dcffb9", "#b9ffb9", "#b9ffdc
                                    "#b9dcff", "#dcb9ff", "#ffb9dc", "#ffb9b9", "#ffdcb9"};
 constexpr char SECS[][8] = {"#cccc33", "#99cc33", "#7f33cc", "#cc33cc", "#cc3380", "#cc3333",
                                    "#cc8033", "#80cc33", "#33cc80", "#33cccc", "#337fcc"};
+constexpr unsigned MAX_DEPTH = 256; /* same cap as treeview's stack: bounds measure_sub/place recursion */
 
 static void parse_node(Str s, Str label[static 1], uint8_t shape[static 1]) {
     typedef struct { char o[3], c[3]; uint8_t sh; } Delim;
@@ -72,17 +74,15 @@ static void place(MNode *v, uint32_t i, double x, double ytop, int dir) {
     }
 }
 
-/* Sweep-and-prune broad phase: node indices kept sorted by left edge (insertion sort, nearly sorted between
- * iterations so ~O(n)); a pair is only tested while the next left edge is within reach of the current right edge. */
-static void sap_sort(size_t n, const MNode V[static n], uint32_t ord[static n]) {
-    for (size_t i = 1; i < n; i++) {
-        uint32_t k = ord[i];
-        double key = V[k].x - V[k].w / 2;
-        size_t j = i;
-        while (j > 0 && V[ord[j - 1]].x - V[ord[j - 1]].w / 2 > key) { ord[j] = ord[j - 1]; j--; }
-        ord[j] = k;
-    }
+/* Sweep-and-prune broad phase: node indices kept sorted by left edge; a pair is only tested
+ * while the next left edge is within reach of the current right edge. */
+static bool sap_sort(size_t n, const MNode V[static n], uint32_t ord[static n], KeyIdx rec[static n]) {
+    for (size_t i = 0; i < n; i++) rec[i] = (KeyIdx){V[ord[i]].x - V[ord[i]].w / 2, ord[i]};
+    if (!sort_stable(rec, n, sizeof *rec, key_idx_cmp)) return false;
+    for (size_t i = 0; i < n; i++) ord[i] = rec[i].idx;
+    return true;
 }
+
 /* overlap push between i<j (with margin), accumulated into f; the radial seed already fans branches out */
 static void mm_pair(const MNode V[], size_t i, size_t j, double margin, double fx[], double fy[]) {
     double dx = V[j].x - V[i].x, dy = V[j].y - V[i].y;
@@ -98,9 +98,16 @@ static void mm_pair(const MNode V[], size_t i, size_t j, double margin, double f
 [[nodiscard]] static bool mm_relax(Arena a[static 1], size_t n, MNode V[static n]) {
     if (n < 2) return true;
     double *fx = ANEW(a, double, n), *fy = ANEW(a, double, n);
-    uint32_t *ord = ANEW(a, uint32_t, n);
-    if (!fx || !fy || !ord) return false;
+    uint32_t *ord = ANEW(a, uint32_t, n), *end = ANEW(a, uint32_t, n);
+    KeyIdx *rec = ANEW(a, KeyIdx, n);
+    if (!fx || !fy || !ord || !end || !rec) return false;
     for (size_t i = 0; i < n; i++) ord[i] = (uint32_t)i;
+    /* preorder: a subtree is the contiguous range [i, end[i]) */
+    for (size_t i = 0; i < n; i++) end[i] = (uint32_t)i + 1;
+    for (size_t i = n; i-- > 1;) {
+        uint32_t p = V[i].parent;
+        if (end[i] > end[p]) end[p] = end[i];
+    }
     /* seed: pull every node in along its radial direction to the spring rest length from its parent
      * (parents precede children), so the relaxation only has to fix local overlaps */
     for (size_t i = 1; i < n; i++) {
@@ -110,14 +117,13 @@ static void mm_pair(const MNode V[], size_t i, size_t j, double margin, double f
         double ext = fmin(ux > 1e-6 ? (V[i].w + V[p].w) / 2 / ux : HUGE_VAL, uy > 1e-6 ? (V[i].h + V[p].h) / 2 / uy : HUGE_VAL);
         double k = (ext + 40) / d;
         if (k < 1) {
-            /* move the whole subtree: children are later in the array, shift them by the same delta */
+            /* move the whole subtree: it is the contiguous range [i, end[i]), shift it by the same delta.
+             * Skip the pull-in when it would collapse the node's radial seed radius (the need radius
+             * that fits its wedge) by more than 4x: a wide tree would otherwise cram every child onto
+             * a tiny ring around the parent and the overlap pass goes quadratic on the pile-up */
             double sx = dx * (k - 1), sy = dy * (k - 1);
-            V[i].x += sx, V[i].y += sy;
-            for (size_t c = i + 1; c < n; c++) {
-                uint32_t q = V[c].parent;
-                while (q != 0 && q != i) q = V[q].parent;
-                if (q == i) V[c].x += sx, V[c].y += sy;
-            }
+            if (hypot(V[i].x + sx, V[i].y + sy) >= hypot(V[i].x, V[i].y) / 4)
+                for (size_t c = i; c < end[i]; c++) V[c].x += sx, V[c].y += sy;
         }
     }
     for (int it = 0; it < 30; it++) {
@@ -132,7 +138,7 @@ static void mm_pair(const MNode V[], size_t i, size_t j, double margin, double f
             fx[i] -= f * dx / d, fy[i] -= f * dy / d;
             fx[p] += f * dx / d * 0.5, fy[p] += f * dy / d * 0.5;
         }
-        sap_sort(n, V, ord);
+        if (!sap_sort(n, V, ord, rec)) return false;
         for (size_t s = 0; s < n; s++) {
             uint32_t i = ord[s];
             double xr = V[i].x + V[i].w / 2 + 14;
@@ -151,7 +157,7 @@ static void mm_pair(const MNode V[], size_t i, size_t j, double margin, double f
     }
     for (int it = 0; it < 60; it++) { /* final hard de-overlap */
         bool any = false;
-        sap_sort(n, V, ord);
+        if (!sap_sort(n, V, ord, rec)) return false;
         for (size_t s = 0; s < n; s++)
             for (size_t t = s + 1; t < n && V[ord[t]].x - V[ord[t]].w / 2 < V[ord[s]].x + V[ord[s]].w / 2 + 8; t++) {
                     {
@@ -249,7 +255,7 @@ DIAG_FN(mindmap_render) {
                 line = str_trim((Str){.p = line.p, .n = end - lo});
             }
         }
-        MNode m = {.parent = UINT32_MAX, .first = UINT32_MAX, .next = UINT32_MAX};
+        MNode m = {.parent = UINT32_MAX, .first = UINT32_MAX, .last = UINT32_MAX, .next = UINT32_MAX};
         for (size_t i = 0; i + 3 <= line.n; i++)
             if (!memcmp(line.p + i, ":::", 3)) {
                 m.cls = str_trim((Str){.p = line.p + i + 3, .n = line.n - i - 3});
@@ -273,13 +279,15 @@ DIAG_FN(mindmap_render) {
             while (ind.v[p] >= in) p = v.v[p].parent;
             m.parent = p;
             m.depth = v.v[p].depth + 1;
+            if (m.depth > MAX_DEPTH) return diag_fail(err_off, msg, lo, "mindmap too deep");
         }
         if (!VEC_PUSH(a, &v, m) || !VEC_PUSH(a, &ind, (uint32_t)in)) return MMD_ERR_NOMEM;
         uint32_t me = (uint32_t)v.n - 1;
-        if (m.parent != UINT32_MAX) { /* append as last child */
-            uint32_t *pp = &v.v[m.parent].first;
-            while (*pp != UINT32_MAX) pp = &v.v[*pp].next;
-            *pp = me;
+        if (m.parent != UINT32_MAX) { /* append as last child, via the parent's tail index */
+            uint32_t last = v.v[m.parent].last;
+            if (last == UINT32_MAX) v.v[m.parent].first = me;
+            else v.v[last].next = me;
+            v.v[m.parent].last = me;
         }
     }
     if (!v.n) return diag_fail(err_off, msg, off, "mindmap has no nodes");
@@ -315,8 +323,7 @@ DIAG_FN(mindmap_render) {
     for (size_t i = 1; i < v.n; i++) if (V[i].depth == 1) V[i].sec = k++;
     for (size_t i = 1; i < v.n; i++) if (V[i].depth > 1) V[i].sec = V[V[i].parent].sec;
     V[0].x = 0, V[0].y = 0;
-    bool tidy = false;
-    for (size_t i = 0; i + 9 <= off && !tidy; i++) tidy = !memcmp(src + i, "tidy-tree", 9);
+    bool tidy = str_eq(dcfg_get_str(S("layout")), S("tidy-tree")); /* mermaid's top-level layout key */
     if (!tidy) {
         double *leaves = ANEW(a, double, v.n), *ang = ANEW(a, double, v.n), *wedge = ANEW(a, double, v.n);
         if (!leaves || !ang || !wedge) return MMD_ERR_NOMEM;
@@ -339,7 +346,10 @@ DIAG_FN(mindmap_render) {
         }
         /* per-node radius: just past the parent, but far enough out that its chord fits its wedge */
         double *rad = ANEW(a, double, v.n);
-        if (!rad) return MMD_ERR_NOMEM;
+        uint32_t *nsib = ANEW(a, uint32_t, v.n);
+        if (!rad || !nsib) return MMD_ERR_NOMEM;
+        for (size_t i = 0; i < v.n; i++) nsib[i] = 0;
+        for (size_t i = 1; i < v.n; i++) nsib[V[i].parent]++;
         rad[0] = 0;
         for (size_t i = 1; i < v.n; i++) { /* parents precede children */
             uint32_t p = V[i].parent;
@@ -347,9 +357,7 @@ DIAG_FN(mindmap_render) {
             double r = rad[p] + sp + si + 30;
             double need = (2 * si + 12) / (2 * sin(fmin(wedge[i], M_PI) / 2));
             if (p && need > r) { /* only push out when the sibling-wedge is actually crowded */
-                uint32_t nsib = 0;
-                for (uint32_t c = V[p].first; c != UINT32_MAX; c = V[c].next) nsib++;
-                if (nsib > 1 || leaves[i] > 1) r = need;
+                if (nsib[p] > 1 || leaves[i] > 1) r = need;
             } else if (!p && need > r) r = need;
             rad[i] = r;
         }
