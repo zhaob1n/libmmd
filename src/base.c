@@ -656,6 +656,49 @@ void buf_xml(Buf b[restrict static 1], Str s) {
     buf_put(b, s.n - run, s.p + run);
 }
 
+void buf_xml_attr(Buf b[restrict static 1], Str s) {
+    for (size_t i = 0; i < s.n; i++) {
+        unsigned char ch = (unsigned char)s.p[i];
+        switch (ch) {
+        case '&': buf_lit(b, "&amp;"); break;
+        case '<': buf_lit(b, "&lt;"); break;
+        case '>': buf_lit(b, "&gt;"); break;
+        case '"': buf_lit(b, "&quot;"); break;
+        case '\'': buf_lit(b, "&#39;"); break;
+        default: if (ch >= 0x20 && ch != 0x7f) buf_ch(b, (char)ch); /* drop control bytes (invalid in XML) */
+        }
+    }
+}
+
+bool str_next_item(Str list[static 1], char sep, Str item[static 1]) {
+    while (list->n && list->p[0] == sep) list->p++, list->n--;
+    if (!list->n) return false;
+    char q = 0;
+    int depth = 0;
+    size_t i = 0;
+    for (; i < list->n; i++) {
+        char c = list->p[i];
+        if (q) { if (c == q) q = 0; continue; }
+        if (c == '"' || c == '\'') q = c;
+        else if (c == '(') depth++;
+        else if (c == ')' && depth) depth--;
+        else if (c == sep && !depth) break;
+    }
+    *item = str_trim((Str){.p = list->p, .n = i});
+    list->p += i;
+    list->n -= i;
+    if (list->n && list->p[0] == sep) list->p++, list->n--;
+    return true;
+}
+
+void src_line_col(size_t n, const char s[static n], size_t off, uint32_t line[static 1], uint32_t col[static 1]) {
+    *line = 1, *col = 1;
+    if (off > n) off = n;
+    for (size_t i = 0; i < off; i++)
+        if (s[i] == '\n') (*line)++, *col = 1;
+        else (*col)++;
+}
+
 #ifdef MMD_PROFILE
 #include <stdio.h>
 #include <string.h>

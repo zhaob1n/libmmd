@@ -151,25 +151,33 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
     }
 }
 
-void dg_head(Buf b[restrict static 1], BBox bb, double m, const char kind[restrict static 1], size_t ncss,
-             const char css[restrict ncss]) {
-    double x = bb.x0 - m, y = bb.y0 - m, w = bb.x1 - bb.x0 + 2 * m, h = bb.y1 - bb.y0 + 2 * m;
-    size_t kl = strlen(kind);
-    buf_lit(b, "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"mermaid\" class=\""); buf_put(b, kl, kind);
+void dg_svg_open(Buf b[restrict static 1], double x, double y, double w, double h, const char cls[restrict static 1],
+                 const char aria[restrict static 1]) {
+    buf_lit(b, "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"mermaid\" class=\""); buf_cstr(b, cls);
     buf_lit(b, "\" width=\""); buf_num(b, w); buf_lit(b, "\" height=\""); buf_num(b, h);
     buf_lit(b, "\" viewBox=\""); buf_num(b, x); buf_ch(b, ' '); buf_num(b, y); buf_ch(b, ' ');
     buf_num(b, w); buf_ch(b, ' '); buf_num(b, h);
-    buf_lit(b, "\" role=\"graphics-document document\" aria-roledescription=\""); buf_put(b, kl, kind);
-    dcfg_svg_aria(b);
+    buf_lit(b, "\" role=\"graphics-document document\" aria-roledescription=\""); buf_cstr(b, aria);
+    dcfg_svg_aria(b); /* closes the tag; <title>/<desc> from accTitle/accDescr */
+}
+
+void dg_svg_bg(Buf b[restrict static 1], double x, double y, double w, double h, Str fill) {
+    buf_lit(b, "<rect x=\""); buf_num(b, x); buf_lit(b, "\" y=\""); buf_num(b, y);
+    buf_lit(b, "\" width=\""); buf_num(b, w); buf_lit(b, "\" height=\""); buf_num(b, h); buf_lit(b, "\" fill=\"");
+    if (fill.n) buf_str(b, fill); else buf_lit(b, "white");
+    buf_lit(b, "\"/>");
+}
+
+void dg_head(Buf b[restrict static 1], BBox bb, double m, const char kind[restrict static 1], size_t ncss,
+             const char css[restrict ncss]) {
+    double x = bb.x0 - m, y = bb.y0 - m, w = bb.x1 - bb.x0 + 2 * m, h = bb.y1 - bb.y0 + 2 * m;
+    dg_svg_open(b, x, y, w, h, kind, kind);
     buf_lit(b, "<style>#mermaid{font-family:" MMD_FONT_FAMILY ";font-size:16px;fill:#333;}");
     buf_put(b, ncss, css);
     dcfg_theme_css(b, kind);
-    buf_lit(b, "</style><rect x=\""); buf_num(b, x); buf_lit(b, "\" y=\""); buf_num(b, y);
-    buf_lit(b, "\" width=\""); buf_num(b, w); buf_lit(b, "\" height=\""); buf_num(b, h); buf_lit(b, "\" fill=\"");
+    buf_lit(b, "</style>");
     /* mermaid's xychart paints its own background, xyChart.backgroundColor (the theme's by default) */
-    Str bg = dcfg_tv(strcmp(kind, "xychart") ? "background" : "xyChart.backgroundColor");
-    if (bg.n) buf_str(b, bg); else buf_lit(b, "white");
-    buf_lit(b, "\"/>");
+    dg_svg_bg(b, x, y, w, h, dcfg_tv(strcmp(kind, "xychart") ? "background" : "xyChart.backgroundColor"));
 }
 
 void dg_rect(Buf b[restrict static 1], double x, double y, double w, double h, double rx, const char *restrict cls) {
@@ -286,11 +294,7 @@ void dg_rect_fill(Buf b[restrict static 1], double x, double y, double w, double
     buf_lit(b, "\"/>");
 }
 Str dg_wrap(Arena a[static 1], Str raw, double fs, double maxw) { return dg_wrapf(a, raw, fs, maxw, text_width); }
-
-Str dg_wrapf(Arena a[static 1], Str raw, double fs, double maxw, double (*meas)(Str, double)) {
-    bool ok = true;
-    Str s = label_normalize(a, raw, &ok);
-    if (!ok) return (Str){};
+Str dg_wrap_lines(Arena a[static 1], Str s, double fs, double maxw, double (*meas)(Str, double)) {
     double w;
     unsigned nl;
     label_measure_f(s, fs, meas, &w, &nl);
@@ -310,6 +314,67 @@ Str dg_wrapf(Arena a[static 1], Str raw, double fs, double maxw, double (*meas)(
     }
     if (lastsp != SIZE_MAX && lastsp >= ls && meas((Str){.p = o + ls, .n = s.n - ls}, fs) > maxw) o[lastsp] = '\n';
     return (Str){.p = o, .n = s.n};
+}
+
+Str dg_wrapf(Arena a[static 1], Str raw, double fs, double maxw, double (*meas)(Str, double)) {
+    bool ok = true;
+    Str s = label_normalize(a, raw, &ok);
+    if (!ok) return (Str){};
+    return dg_wrap_lines(a, s, fs, maxw, meas);
+}
+
+bool seg_box_clip(double x0, double y0, double x1, double y1, double bx0, double by0, double bx1, double by1,
+                  double t[static 2]) {
+    double xmin = fmin(bx0, bx1), xmax = fmax(bx0, bx1), ymin = fmin(by0, by1), ymax = fmax(by0, by1);
+    double dx = x1 - x0, dy = y1 - y0, t0 = 0, t1 = 1;
+    const double p[4] = {-dx, dx, -dy, dy};
+    const double q[4] = {x0 - xmin, xmax - x0, y0 - ymin, ymax - y0};
+    for (size_t i = 0; i < 4; i++) {
+        if (p[i] == 0) {
+            if (q[i] < 0) return false;
+            continue;
+        }
+        double r = q[i] / p[i];
+        if (p[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+    }
+    if (t0 > t1) return false;
+    t[0] = t0, t[1] = t1;
+    return true;
+}
+
+void dg_ref_split(Str ref, Str id[static 1], Str label[static 1], Str cls[static 1]) {
+    *id = *label = *cls = (Str){};
+    ref = str_trim(ref);
+    const char *b = memchr(ref.p, '[', ref.n);
+    const char *close = nullptr;
+    if (b) {
+        bool inq = false;
+        for (const char *q = b + 1; q < ref.p + ref.n; q++) {
+            if (*q == '"') inq = !inq;
+            else if (*q == ']' && !inq) { close = q; break; }
+        }
+        Str in = str_trim((Str){.p = b + 1, .n = (close ? (size_t)(close - b - 1) : ref.n - (size_t)(b + 1 - ref.p))});
+        if (in.n >= 2 && in.p[0] == '"' && in.p[in.n - 1] == '"') in.p++, in.n -= 2;
+        *label = in;
+        *id = str_trim((Str){.p = ref.p, .n = (size_t)(b - ref.p)});
+        if (close) {
+            Str tail = str_trim((Str){.p = close + 1, .n = ref.n - (size_t)(close + 1 - ref.p)});
+            if (tail.n >= 3 && tail.p[0] == ':' && tail.p[1] == ':' && tail.p[2] == ':')
+                *cls = str_trim((Str){.p = tail.p + 3, .n = tail.n - 3});
+        }
+        return;
+    }
+    bool inq = false;
+    for (size_t k = 0; k + 2 < ref.n; k++) {
+        if (ref.p[k] == '"') inq = !inq;
+        else if (!inq && ref.p[k] == ':' && ref.p[k + 1] == ':' && ref.p[k + 2] == ':') {
+            *id = str_trim((Str){.p = ref.p, .n = k});
+            *cls = str_trim((Str){.p = ref.p + k + 3, .n = ref.n - k - 3});
+            return;
+        }
+    }
+    *id = ref;
 }
 
 /* ---- free-form renderer helpers ---- */
@@ -396,6 +461,48 @@ void dg_css_put(Buf b[static 1], Str css) {
     for (size_t k = 0; k < css.n; k++) {
         char ch = css.p[k] == ',' ? ';' : css.p[k];
         if (ch != '"' && ch != '<' && ch != '&') buf_ch(b, ch);
+    }
+}
+
+void dg_css_out(Buf b[static 1], Str css, bool text) {
+    size_t i = 0;
+    while (i < css.n) {
+        size_t st = i;
+        int depth = 0;
+        while (i < css.n && !(css.p[i] == ',' && depth == 0) && css.p[i] != ';') {
+            if (css.p[i] == '(') depth++;
+            else if (css.p[i] == ')') depth--;
+            i++;
+        }
+        Str decl = str_trim((Str){.p = css.p + st, .n = i - st});
+        i++;
+        if (!decl.n) continue;
+        bool is_color = str_starts(decl, S("color"));
+        if (text) {
+            if (!is_color) continue;
+            const char *c = memchr(decl.p, ':', decl.n);
+            if (!c) continue;
+            buf_lit(b, "fill:");
+            buf_xml(b, str_trim((Str){.p = c + 1, .n = decl.n - (size_t)(c + 1 - decl.p)}));
+            buf_ch(b, ';');
+        } else {
+            if (is_color) continue;
+            buf_xml(b, decl);
+            buf_ch(b, ';');
+        }
+    }
+}
+
+void dg_class_css(Buf b[static 1], const Graph g[restrict static 1], Str classes, bool text) {
+    Str cl = classes;
+    while (cl.n) {
+        const char *sp = memchr(cl.p, ' ', cl.n);
+        size_t len = sp ? (size_t)(sp - cl.p) : cl.n;
+        Str name = {.p = cl.p, .n = len};
+        for (size_t i = 0; i < g->classdefs.n; i++) /* mermaid appends every classDef with this name */
+            if (str_eq(g->classdefs.v[i].name, name)) dg_css_out(b, g->classdefs.v[i].css, text);
+        cl.p += len; cl.n -= len;
+        if (cl.n) cl.p++, cl.n--;
     }
 }
 

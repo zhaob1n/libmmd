@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "utf8.h"
 /* ---- JavaScript's Number methods, on x >= 0 ----
  * toFixed, toExponential and toPrecision take the larger of two equally near results, where
  * glibc's printf rounds half to even. printf's expansions are exact at any precision, so take
@@ -237,7 +238,7 @@ static size_t group(const char *v, size_t n, long width, char o[static 1]) {
 
 static size_t cps(const char *s, size_t n) { /* JavaScript's length: every character here is in the BMP */
     size_t c = 0;
-    for (size_t i = 0; i < n; i++) c += ((unsigned char)s[i] & 0xC0) != 0x80;
+    for (size_t i = 0; i < n;) { bool valid; i += utf8_step(n, (const uint8_t *)s, i, &valid); c++; }
     return c;
 }
 

@@ -35,14 +35,8 @@ static void kv_put(Str k, Str v) {
     cur.kv[cur.n++] = (DKV){.k = k, .v = v};
 }
 
-/* dotted key = prefix + "." + k, in the arena */
-static Str join(Str pre, Str k) {
-    if (!pre.n) return k;
-    char *p = ANEW(cur_a, char, pre.n + 1 + k.n);
-    if (!p) return (Str){};
-    memcpy(p, pre.p, pre.n), p[pre.n] = '.', memcpy(p + pre.n + 1, k.p, k.n);
-    return (Str){.p = p, .n = pre.n + 1 + k.n};
-}
+/* dotted key = prefix + "." + k, in the arena; an empty prefix is k itself (no dot, no copy) */
+static Str join(Str pre, Str k) { return pre.n ? STR_CAT(cur_a, pre, S("."), k) : k; }
 
 /* ---- relaxed JSON: quoted or bare keys/values, nested objects flattened, arrays skipped ---- */
 typedef struct JP { const char *s; size_t n, i; } JP;

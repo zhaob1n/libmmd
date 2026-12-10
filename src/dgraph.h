@@ -34,6 +34,13 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
 /* svg root with viewBox, <style>, white background */
 void dg_head(Buf b[restrict static 1], BBox bb, double margin, const char kind[restrict static 1], size_t ncss,
              const char css[restrict ncss]);
+/* lower-level svg head pieces (dg_head is built from them): the opening <svg> tag for the explicit
+ * viewBox rect (x,y,w,h), class cls, aria-roledescription suffix aria (dcfg_svg_aria closes the tag
+ * and writes <title>/<desc>), then the caller's <style>… body or defs; and the background rect
+ * (empty fill => "white") */
+void dg_svg_open(Buf b[restrict static 1], double x, double y, double w, double h, const char cls[restrict static 1],
+                 const char aria[restrict static 1]);
+void dg_svg_bg(Buf b[restrict static 1], double x, double y, double w, double h, Str fill);
 #define DG_HEAD(b, bb, m, kind, css) dg_head((b), (bb), (m), (kind), sizeof(css) - 1, (css))
 void dg_rect(Buf b[restrict static 1], double x, double y, double w, double h, double rx, const char *restrict cls);
 void dg_line(Buf b[restrict static 1], double x1, double y1, double x2, double y2, const char *restrict cls);
@@ -86,6 +93,14 @@ static inline bool dg_css_ok(Str v) {
 }
 /* classDef body into a style attribute: ',' separates declarations, '"' '<' '&' are dropped */
 void dg_css_put(Buf b[static 1], Str css);
+/* emit a css list "a:b,c:d" as "a:b;c:d" (buf_xml-escaped, declarations trimmed, ',' inside (...)
+ * kept); text=true picks the color declarations only, as fill:. NOTE this is flowchart's escaping:
+ * dg_css_put above (drop '"' '<' '&', ',' -> ';', no trimming/trailing ';') is NOT the same, so
+ * d_state/d_er class CSS cannot adopt this byte-identically */
+void dg_css_out(Buf b[static 1], Str css, bool text);
+/* the CSS of a space-separated class list from Graph.classdefs, in order (every classDef with a
+ * listed name, via dg_css_out); the class loop of flow_style_attr generalised */
+void dg_class_css(Buf b[static 1], const Graph g[restrict static 1], Str classes, bool text);
 [[nodiscard]] bool dg_parse_num(Str s, double out[static 1]);
 /* ---- free-form (non-graph) renderers: draw into a body Buf while growing a BBox ---- */
 typedef enum TBase { TB_ALPHA, TB_MIDDLE, TB_HANG } TBase;
@@ -110,4 +125,19 @@ void dg_rect_fill(Buf b[restrict static 1], double x, double y, double w, double
 /* normalise (<br>, quotes) then greedily word-wrap to maxw; nullptr-safe: returns {} on OOM */
 [[nodiscard]] Str dg_wrap(Arena a[static 1], Str raw, double fs, double maxw);
 [[nodiscard]] Str dg_wrapf(Arena a[static 1], Str raw, double fs, double maxw, double (*meas)(Str, double));
+/* greedy word-wrap of an already-normalised string to maxw (no label_normalize); {} on OOM */
+[[nodiscard]] Str dg_wrap_lines(Arena a[static 1], Str s, double fs, double maxw, double (*meas)(Str, double));
+/* Liang-Barsky: parametric interval [t0,t1] (t[0],t[1]) of segment (x0,y0)->(x1,y1) inside the box
+ * (bx0,by0)-(bx1,by1) (corners in any order); false, t untouched, when the segment misses the box */
+[[nodiscard]] bool seg_box_clip(double x0, double y0, double x1, double y1, double bx0, double by0, double bx1,
+                                double by1, double t[static 2]);
+/* Split a Name[label]:::cls reference into its parts (all trimmed; absent parts are {}):
+ *   ref   := ws id ( ws '[' label ']' )? ( ':::' cls )? ws
+ *   id    := everything before '[' or ':::' or the end (may contain spaces; callers validate)
+ *   label := up to the first ']' outside double quotes, one pair of outer '"' stripped;
+ *            an unclosed '[' takes the rest as the label and there is no cls
+ *   cls   := everything after the ':::' following the ']' (or after id when there is no bracket),
+ *            up to the end (a trailing empty ':::' yields {}); a ':::' inside [...] or inside
+ *            double quotes is label/id text, not the class cut */
+void dg_ref_split(Str ref, Str id[static 1], Str label[static 1], Str cls[static 1]);
 #endif

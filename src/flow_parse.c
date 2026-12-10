@@ -22,16 +22,11 @@ typedef struct P {
 } P;
 constexpr int32_t AF_GLOBAL = -2; /* sg[] entry for `global … end`, nparent of a node mentioned there */
 
-/* character classes, table driven */
-enum { C_ID = 1u, C_SP = 2u, C_LINK = 4u };
-constexpr uint8_t CC[256] = {
-    [' '] = C_SP, ['\t'] = C_SP, ['\r'] = C_SP,
-    ['-'] = C_LINK, ['='] = C_LINK, ['.'] = C_LINK, ['~'] = C_LINK,
-    ['_'] = C_ID,
-    ['0' ... '9'] = C_ID, ['A' ... 'Z'] = C_ID, ['a' ... 'z'] = C_ID,
-    [0x80 ... 0xFF] = C_ID,
-};
-static inline bool cid(char c) { return CC[(unsigned char)c] & C_ID; }
+/* identifier byte: an ASCII word byte or any byte >= 0x80 (as scan_id admits) */
+static inline bool cid(char c) {
+    unsigned char u = (unsigned char)c;
+    return u >= 0x80 || is_word_byte(u);
+}
 
 static inline char pk(const P p[static 1], size_t k) { return p->i + k < p->n ? p->s[p->i + k] : 0; }
 static inline void skip_sp(P p[static 1]) { if (p->i < p->n) p->i = scan_sp(p->n, p->s, p->i); }
@@ -228,7 +223,7 @@ static bool link_start(const P p[static 1]) {
                       size_t ndot[static 1], size_t nt[static 1]) {
     *nd = *ne = *ndot = *nt = 0;
     size_t st = p->i;
-    while (p->i < p->n && (CC[(unsigned char)p->s[p->i]] & C_LINK)) {
+    while (p->i < p->n && (p->s[p->i] == '-' || p->s[p->i] == '=' || p->s[p->i] == '.' || p->s[p->i] == '~')) {
         char c = p->s[p->i++];
         if (c == '-') ++*nd;
         else if (c == '=') ++*ne;
@@ -408,16 +403,6 @@ static Str read_list(P p[static 1]) {
     while (p->i < p->n && !is_sp(p->s[p->i]) && p->s[p->i] != '\n') p->i++;
     return (Str){.p = p->s + st, .n = p->i - st};
 }
-[[nodiscard]] static bool list_next(Str list[static 1], Str item[static 1]) {
-    while (list->n && list->p[0] == ',') list->p++, list->n--;
-    if (!list->n) return false;
-    const char *c = memchr(list->p, ',', list->n);
-    size_t len = c ? (size_t)(c - list->p) : list->n;
-    *item = str_trim((Str){.p = list->p, .n = len});
-    list->p += len;
-    list->n -= len;
-    return true;
-}
 
 static mmd_status parse_subgraph(P p[static 1]) {
     Graph *g = p->g;
@@ -518,7 +503,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
     if (str_eq(w, S("classDef"))) {
         Str names = read_list(p);
         Str css = rest_of_line(p), item;
-        while (list_next(&names, &item)) {
+        while (str_next_item(&names, ',', &item)) {
             ClassDef cd = {.name = item};
             if (!graph_add_css(g->arena, &cd.css, css)) return MMD_ERR_NOMEM;
             if (!VEC_PUSH(g->arena, &g->classdefs, cd)) return MMD_ERR_NOMEM;
@@ -530,7 +515,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
         skip_sp(p);
         Str cls = read_word(p), item;
         if (!cls.n) return fail(p, "expected class name");
-        while (list_next(&ids, &item)) {
+        while (str_next_item(&ids, ',', &item)) {
             int32_t s = graph_find_sg(g, item);
             if (s != NONE) { if (!graph_add_class(g->arena, &g->sclass[s], cls)) return MMD_ERR_NOMEM; continue; }
             int32_t v = graph_intern(g, item, nullptr);
@@ -553,7 +538,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
     if (str_eq(w, S("linkStyle"))) {
         Str idx = read_list(p), item;
         Str css = rest_of_line(p);
-        while (list_next(&idx, &item)) {
+        while (str_next_item(&idx, ',', &item)) {
             LinkStyle ls = {.idx = -1};
             if (!str_eq(item, S("default"))) {
                 int64_t v = 0;

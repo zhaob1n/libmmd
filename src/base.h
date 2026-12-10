@@ -93,6 +93,10 @@ static inline size_t scan_xml_plain(size_t n, const char s[static n], size_t i) 
 #endif
 
 static inline bool is_sp(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+/* ASCII word byte [0-9A-Za-z_]; bytes >= 0x80 are not word bytes here (scan_id admits them, this does not) */
+static inline bool is_word_byte(unsigned char c) {
+    return c == '_' || (unsigned)(c - '0') < 10u || (unsigned)((c | 32) - 'a') < 26u;
+}
 static inline Str str_trim(Str s) {
     while (s.n && (is_sp(s.p[0]) || s.p[0] == '\n')) s.p++, s.n--;
     while (s.n && (is_sp(s.p[s.n - 1]) || s.p[s.n - 1] == '\n')) s.n--;
@@ -281,6 +285,15 @@ size_t num_shortest(double a, char dig[static 17], int e[static 1]);
  * NUL-terminated; returns the length (at most 25). */
 size_t fmt_js(double v, char out[static 32]);
 void buf_xml(Buf b[restrict static 1], Str s); /* XML-escape text, handles mermaid #entity; */
+/* Escape s as an XML attribute value: & < > " ' are replaced (&#39; for '), control bytes and DEL dropped */
+void buf_xml_attr(Buf b[restrict static 1], Str s);
+/* HTML named entity -> code point (0 if unknown); defined in base.c */
+uint32_t ent_lookup(size_t n, const char s[static n]);
+/* Next item of a sep-separated list: sep inside "…", '…' or (…) does not split, items are trimmed,
+ * leading and repeated seps are skipped (no empty items). Advances list past the item and its sep. */
+[[nodiscard]] bool str_next_item(Str list[static 1], char sep, Str item[static 1]);
+/* 1-based line/col (byte columns) of off in s[0..n); off is clamped to n */
+void src_line_col(size_t n, const char s[static n], size_t off, uint32_t line[static 1], uint32_t col[static 1]);
 
 #ifdef MMD_PROFILE
 /* per-phase cycle accounting: time since the previous mark is charged to name ("" just resets);

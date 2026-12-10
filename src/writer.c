@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include "base.h"
+#include "utf8.h"
 
 struct mmd_writer {
     Buf b;
@@ -60,15 +61,7 @@ mmd_status mmd_writer_text(const mmd_writer *w, const char **s, size_t *len, mmd
     *len = 0;
     if (err) *err = (mmd_error){.code = st};
     if (st) {
-        if (err && st == MMD_ERR_SYNTAX) {
-            uint32_t line = 1, col = 1;
-            for (size_t i = 0; i < w->err_at; i++) {
-                if (w->b.p[i] == '\n') line++, col = 1;
-                else col++;
-            }
-            err->line = line;
-            err->col = col;
-        }
+        if (err && st == MMD_ERR_SYNTAX) src_line_col(w->err_at, w->b.p ? w->b.p : "", w->err_at, &err->line, &err->col);
         if (err) snprintf(err->message, sizeof err->message, "%s", st == MMD_ERR_SYNTAX ? w->msg : mmd_status_str(st));
         return st;
     }
@@ -113,22 +106,6 @@ constexpr uint8_t ESC[128] = {
     ['`'] = CQ, [';'] = CT, [','] = CT, ['~'] = CT,
 };
 
-static inline bool u8_cont(unsigned char c) { return (c & 0xC0u) == 0x80u; }
-/* length of the valid UTF-8 sequence at s[0], 0 if invalid; s is NUL-terminated, and each byte is
- * checked before the next is read, so this never reads past the terminator */
-static size_t utf8_len(const unsigned char *s) {
-    unsigned c = s[0];
-    if (c >= 0xC2 && c <= 0xDF) return u8_cont(s[1]) ? 2 : 0;
-    if (c >= 0xE0 && c <= 0xEF) {
-        unsigned lo = c == 0xE0 ? 0xA0 : 0x80, hi = c == 0xED ? 0x9F : 0xBF;
-        return s[1] >= lo && s[1] <= hi && u8_cont(s[2]) ? 3 : 0;
-    }
-    if (c >= 0xF0 && c <= 0xF4) {
-        unsigned lo = c == 0xF0 ? 0x90 : 0x80, hi = c == 0xF4 ? 0x8F : 0xBF;
-        return s[1] >= lo && s[1] <= hi && u8_cont(s[2]) && u8_cont(s[3]) ? 4 : 0;
-    }
-    return 0;
-}
 
 /* a letter, digit or non-ASCII byte: markdown's '_' inside one is not emphasis */
 static inline bool md_word(char c) {
@@ -154,21 +131,15 @@ static bool must_esc(const char *s, size_t i, unsigned ctx, unsigned flags) {
     return false;
 }
 
-/* code point of the valid k-byte sequence at s */
-static uint32_t utf8_cp(const unsigned char *s, size_t k) {
-    uint32_t cp = k == 1 ? s[0] : s[0] & (0x7Fu >> k);
-    for (size_t j = 1; j < k; j++) cp = cp << 6 | (s[j] & 0x3Fu);
-    return cp;
-}
 
 /* false (and the error set) when s can't be written in ctx */
 static bool put_esc(mmd_writer w[static 1], size_t at, const char *fn, const char *s, unsigned ctx, unsigned flags) {
-    size_t run = 0, i = 0, lead = flags & W_LEAD ? strspn(s, " \t") : SIZE_MAX;
+    size_t run = 0, i = 0, lead = flags & W_LEAD ? strspn(s, " \t") : SIZE_MAX, n = strlen(s);
     for (; s[i]; i++) {
         unsigned char c = (unsigned char)s[i];
-        size_t k = c >= 0x80 ? utf8_len((const unsigned char *)s + i) : 1;
+        uint32_t cp = c >= 0x80 ? utf8_decode(n, (const uint8_t *)s, i) : c;
+        size_t k = cp == UINT32_MAX ? 0 : utf8_len(cp);
         if (!k) return fail(w, at, "%s: invalid UTF-8 at byte %zu", fn, i), false;
-        uint32_t cp = utf8_cp((const unsigned char *)s + i, k);
         if (ctx == CC) { /* mermaid's sankey CSV: printable ASCII, no entity, no %%{ directive (even quoted);
                           * it shows < > as &lt; &gt; or drops "<x" */
             if (c >= 0x80 || c == 0x7F || c == '\t' || c == '<' || c == '>' || (c == '%' && !strncmp(s + i, "%%{", 3)) ||
@@ -250,11 +221,11 @@ void mmd_w_id(mmd_writer *w, const char *s) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c >= 0x80) {
-            size_t k = utf8_len((const unsigned char *)s + i);
-            if (!k) return fail(w, w->b.n, "mmd_w_id: invalid UTF-8 at byte %zu", i);
-            if (k == 4) return fail(w, w->b.n, "mmd_w_id: mermaid's ids stop at U+FFFF (byte %zu)", i); /* emoji */
-            i += k - 1;
-        } else if (!(c == '_' || (unsigned)(c - '0') < 10u || (unsigned)((c | 32) - 'a') < 26u))
+            uint32_t cp = utf8_decode(n, (const uint8_t *)s, i);
+            if (cp == UINT32_MAX) return fail(w, w->b.n, "mmd_w_id: invalid UTF-8 at byte %zu", i);
+            if (cp > 0xFFFF) return fail(w, w->b.n, "mmd_w_id: mermaid's ids stop at U+FFFF (byte %zu)", i); /* emoji */
+            i += utf8_len(cp) - 1;
+        } else if (!is_word_byte(c))
             return fail(w, w->b.n, "mmd_w_id: '%c' (0x%02x) cannot appear in an identifier", c >= 0x20 && c < 0x7F ? c : '?', c);
     }
     buf_put(&w->b, n, s);
@@ -581,7 +552,6 @@ static bool has_kw(const char *s, size_t n, const char *const kw[static n], bool
 }
 #define HAS_KW(s, kw, whole) has_kw((s), countof(kw), (kw), (whole))
 
-static bool is_word(unsigned char c) { return c == '_' || (unsigned)(c - '0') < 10u || (unsigned)((c | 32) - 'a') < 26u; }
 
 /* mmd_w_id, but with the first character as an entity when lead (a keyword would lex there) */
 static void id_lead(mmd_writer w[static 1], const char *id, bool lead) {
@@ -1004,13 +974,13 @@ static void er_word(mmd_writer w[static 1], const char *what, const char *s) {
     static const char *const KEYS[] = {"PK", "FK", "UK"};
     size_t n = strlen(s);
     unsigned char c0 = (unsigned char)s[0];
-    bool ok = n && !HAS_KW(s, KEYS, true) && (c0 == '*' || (is_word(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80);
+    bool ok = n && !HAS_KW(s, KEYS, true) && (c0 == '*' || (is_word_byte(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80);
     for (size_t i = 0; ok && i < n;) { /* per code point: a stray >= 0x80 byte is not a word */
         unsigned char c = (unsigned char)s[i];
-        size_t k = c >= 0x80 ? utf8_len((const unsigned char *)s + i) : 1;
-        uint32_t cp = k ? utf8_cp((const unsigned char *)s + i, k) : 0;
+        uint32_t cp = c >= 0x80 ? utf8_decode(n, (const uint8_t *)s, i) : c;
+        size_t k = cp == UINT32_MAX ? 0 : utf8_len(cp);
         ok = k && cp != 0x7F && !(cp >= 0x80 && cp <= 0x9F) &&
-             (i ? (c >= 0x80 || is_word(c) || strchr("-[]().,*", (char)c)) : (c0 == '*' || (is_word(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80));
+             (i ? (c >= 0x80 || is_word_byte(c) || strchr("-[]().,*", (char)c)) : (c0 == '*' || (is_word_byte(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80));
         i += k ? k : 1;
     }
     if (!ok) return fail(w, w->b.n, "mmd_er_attr: '%s' is not an attribute %s ([A-Za-z_*] then [A-Za-z0-9_*.,()[]-])", s, what);
@@ -1062,8 +1032,8 @@ static const char *const GIT_KW[] = {"commit", "branch", "merge", "checkout", "s
 /* a REFERENCE: \w([-./\w]*[-\w])?, ASCII, not a keyword and not a number */
 static void git_ref(mmd_writer w[static 1], const char *fn, const char *name) {
     size_t n = strlen(name);
-    bool ok = n && is_word((unsigned char)name[0]) && (is_word((unsigned char)name[n - 1]) || name[n - 1] == '-');
-    for (size_t i = 1; ok && i < n; i++) ok = is_word((unsigned char)name[i]) || strchr("-./", name[i]);
+    bool ok = n && is_word_byte((unsigned char)name[0]) && (is_word_byte((unsigned char)name[n - 1]) || name[n - 1] == '-');
+    for (size_t i = 1; ok && i < n; i++) ok = is_word_byte((unsigned char)name[i]) || strchr("-./", name[i]);
     if (!ok) return fail(w, w->b.n, "%s: branch name '%s' must match \\w([-./\\w]*[-\\w])?", fn, name);
     if (HAS_KW(name, GIT_KW, true) || strspn(name, "0123456789.") == n)
         return fail(w, w->b.n, "%s: '%s' would read as a keyword or number, not a branch", fn, name);

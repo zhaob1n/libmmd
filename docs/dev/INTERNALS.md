@@ -5,15 +5,17 @@ Numbers here are historical; see bench/results_v*.txt.
 ## Pipeline
 | stage | file | notes |
 |---|---|---|
-| arena + views | `src/base.[ch]` | chunked bump arena, in-place growth of last alloc, zero-copy `Str` views, typed `VEC` |
-| lexer/parser | `src/flow_parse.c` | single pass, table-driven char classes, open-addressing intern table |
+| arena + views | `src/base.[ch]` | chunked bump arena, in-place growth of last alloc, zero-copy `Str` views, typed `VEC`; `StrIdx` (Str → position hash over a caller's array, first duplicate wins; node, subgraph and diagram id lookups), `is_word_byte`, `buf_xml_attr`, `str_next_item` (quote/paren-aware list splitter), `src_line_col`, `ent_lookup` |
+| lexer/parser | `src/flow_parse.c` | single pass, `scan_id`/`is_word_byte` identifier class, open-addressing intern table |
 | ranking | `src/nsimplex.c` | greedy FAS (Eades) cycle removal; network simplex (dagre formulation) with graphviz-style incremental cut values / `dfs_range` |
 | ordering | `src/layout.c` | DFS init order, up/down barycenter sweeps (≤24, stop after 4 non-improving), Fenwick-tree crossing count, cluster-contiguous keys + dagre-style border chains |
 | x coords | `src/layout.c` | Brandes–Köpf: type-1 conflicts, 4 alignments, compaction, balance |
 | output | `src/flow_svg.c` | d3 `curveBasis` paths, boundary clipping per shape, markers, styles; fixed-point number formatting (no printf) |
 | sequence | `src/seq.c` | participants/actors, all arrows, activations, notes, blocks, autonumber, `A->>()B` / `A()->>B` central-connection dots |
 | diagram registry | `src/d_registry.c`, `src/diagrams.h` | keyword → renderer table; new types live in `src/d_*.c` |
-| shared helpers | `src/dgraph.[ch]` | graph building on top of `flow_layout`, line scanner, SVG primitives |
+| shared helpers | `src/dgraph.[ch]` | graph building on top of `flow_layout`, line scanner, SVG primitives (`dg_head` from `dg_svg_open`/`dg_svg_bg`), `dg_wrap_lines`, `seg_box_clip`, `dg_ref_split`, `dg_class_css`/`dg_css_out` classDef CSS; subgraph index is eager (`graph_sg_add`/`graph_sg_reindex`, `selfloop_index` in `src/graph.[ch]`) |
+| sort | `src/sort.[ch]` | the shared stable sort: fluxsort over quadsort (public domain, `sort_stable`; insertion for ≤16 small records; false only when offset scratch cannot be allocated), `KeyIdx`/`key_idx_cmp` for sorting indices by a key, `cmp_u32`/`cmp_u64`/`cmp_double`. The layered layout's hot sorts (`bc_sort`, dorder's `msort`, ikey/port/crossing sorts) stay typed: through the comparator pointer they measured 1–6% slower |
+| utf8 | `src/utf8.h` | scalar length/encode, strict `utf8_decode`, maximal-subpart `utf8_step` (invalid input is the caller's policy) |
 | writer | `src/writer.c`, writer section of `include/mmd.h` | builds mermaid text by escape context (entities `#NN;`), shortest round-trip numbers, typed helpers for eleven diagram types; per-diagram audit in [writer.md](writer.md) |
 | stateDiagram(-v2) | `src/d_state.c` | composites (recursive per-scope layout; a composite or region a transition crosses stays a cluster of its parent's graph), `--` regions, `[*]`, fork/join/choice, notes (`state.wrappingWidth`), classDef; each scope reaches dagre in mermaid's order (dataFetcher's node list, each cluster before its first member, edges touching a composite last): 96% x / 95% y of node pairs agree with mermaid-cli 12 (classic, dagre) on the docs examples and state tests (`bench/stateagree.py`) |
 | classDiagram | `src/d_class.c` | members, `~generics~`, visibility/`$`/`*`, annotations, all relations + lollipop, cardinality, namespaces, notes |

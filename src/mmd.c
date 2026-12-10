@@ -74,15 +74,7 @@ static size_t preamble(Str src) {
 static void set_err(mmd_error *err, mmd_status st, size_t n, const char *src, size_t off, const char *msg) {
     if (!err) return;
     *err = (mmd_error){.code = st};
-    if (st == MMD_ERR_SYNTAX) {
-        uint32_t line = 1, col = 1;
-        for (size_t i = 0; i < off && i < n; i++) {
-            if (src[i] == '\n') line++, col = 1;
-            else col++;
-        }
-        err->line = line;
-        err->col = col;
-    }
+    if (st == MMD_ERR_SYNTAX) src_line_col(n, src, off, &err->line, &err->col);
     snprintf(err->message, sizeof err->message, "%s", msg && *msg ? msg : mmd_status_str(st));
 }
 
