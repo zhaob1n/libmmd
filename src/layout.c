@@ -153,7 +153,7 @@ static uint64_t cross_all(const Lay L[static 1], uint32_t *buf, uint32_t *fen) {
     return c;
 }
 
-typedef struct BcItem { double bc; int32_t id; uint32_t i; } BcItem;
+typedef struct BcItem { double bc; int32_t id; } BcItem;
 static inline bool bc_lt(BcItem a, BcItem b) { return a.bc < b.bc || (a.bc == b.bc && a.id < b.id); }
 static void bc_sort(size_t n, BcItem a[restrict static n], BcItem tmp[restrict static n]) {
     if (n <= 24) {
@@ -214,7 +214,7 @@ static void sweep_layer(Lay L[static 1], size_t r, bool down, bool self, BcItem 
         BcItem *it = bcbuf, *tb = it + n;
         for (size_t i = 0; i < n; i++) {
             int32_t v = L->lay[a + i];
-            it[i] = (BcItem){.bc = L->bc[v], .id = v, .i = (uint32_t)i};
+            it[i] = (BcItem){.bc = L->bc[v], .id = v};
         }
         bc_sort(n, it, tb);
         for (size_t i = 0; i < n; i++) {
@@ -352,7 +352,7 @@ static uint64_t transpose(Lay L[static 1], int64_t budget[static 1], uint8_t dir
                     ch = true;
                 }
             }
-            dirty[r + 1] = (uint8_t)(ch ? 2 : (dirty[r + 1] == 2 ? 1 : 0));
+            dirty[r + 1] = (uint8_t)(ch ? 2 : 0);
             improved |= ch;
         }
         if (!improved) break;
@@ -439,8 +439,9 @@ typedef struct BKWork {
 } BKWork;
 
 /* vertical alignment + horizontal compaction for one of the 4 variants */
-/* sepv[i]: separation between lay[i-1] and lay[i] (symmetric, so shared by all 4 passes) */
-static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool left, BKWork W[static 1],
+/* sepv[i]: sep(lay[i-1], lay[i]) for layer-adjacent i (sep adds rpad[left] only, so not symmetric);
+ * right-to-left passes index it mirrored. */
+static void bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool left, BKWork W[static 1],
                     const double *sepv, double *out) {
     size_t V = L->V, R = L->R;
     /* build pass layer order */
@@ -531,7 +532,6 @@ static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool
         if (mn != INFINITY && mn > W->xs[u]) W->xs[u] = mn;
     }
     for (size_t v = 0; v < V; v++) out[v] = left ? W->xs[W->root[v]] : -W->xs[W->root[v]];
-    return qt > 0 || V == 0;
 }
 
 [[nodiscard]] static bool bk(Lay L[static 1]) {
@@ -616,7 +616,7 @@ static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool
     if (!sepv) return false;
     for (size_t r = 0; r < R; r++)
         for (size_t i = L->loff[r] + 1; i < L->loff[r + 1]; i++) sepv[i] = sep(L, L->lay[i - 1], L->lay[i]);
-    for (size_t k = 0; k < countof(xss); k++) { (void)bk_pass(L, &conf, k < 2, (k & 1u) == 0, &W, sepv, xss[k]); PMARK("bk-pass"); }
+    for (size_t k = 0; k < countof(xss); k++) { bk_pass(L, &conf, k < 2, (k & 1u) == 0, &W, sepv, xss[k]); PMARK("bk-pass"); }
     /* align to the narrowest layout */
     double mins[4], maxs[4], best = INFINITY;
     unsigned bi = 0;
@@ -715,6 +715,12 @@ constexpr size_t DAGRE_RANK_MAX_N = 256; /* dagre rank+order up to this many nod
 constexpr size_t DAGRE_ORDER_MAX_S = 1024;
 constexpr size_t ORDER_ONE_SWEEP_MAX = 4096;
 constexpr size_t ACYC_GREEDY_REV_DIV = 20; /* DFS reverses >= 5% of nodes' worth of edges */
+
+/* dagre-faithful ranking/order apply (also gates self-loop expansion, which mimics dagre's) */
+static bool dagre_mode(const Graph g[static 1]) {
+    return g->order_mode != MMD_ORDER_FAST && g->ns <= DAGRE_ORDER_MAX_S &&
+           (g->order_mode == MMD_ORDER_DAGRE || g->nn <= DAGRE_RANK_MAX_N);
+}
 
 /* JS array-index value of an id (graphlib keys enumerate these first, ascending), or -1 */
 static int64_t js_ikey(Str s) {
@@ -985,16 +991,12 @@ static mmd_status dagre_rank_graph(Arena A[static 1], const Graph g[static 1], s
     size_t NI = N + S, ni = 0;
     uint32_t *items = ANEW(A, uint32_t, NI + 1), *tmp = ANEW(A, uint32_t, NI + 1);
     if (!items || !tmp) return MMD_ERR_NOMEM;
+    memset(items, 0xff, NI * sizeof *items); /* ins[] is a permutation: place directly, then compact hidden gaps */
     for (size_t x = 0; x < NI; x++) {
         if (x < N && (g->nflags[x] & NF_HIDDEN)) continue;
-        items[ni++] = (uint32_t)x;
+        items[ins[x]] = (uint32_t)x;
     }
-    for (size_t i = 1; i < ni; i++) { /* insertion order */
-        uint32_t x = items[i];
-        size_t j = i;
-        while (j > 0 && ins[items[j - 1]] > ins[x]) { items[j] = items[j - 1]; j--; }
-        items[j] = x;
-    }
+    for (size_t i = 0; i < NI; i++) if (items[i] != UINT32_MAX) items[ni++] = items[i];
     {
         size_t a = 0;
         for (size_t i = 0; i < ni; i++) if (ikey[items[i]] >= 0) tmp[a++] = items[i];
@@ -1168,8 +1170,7 @@ static mmd_status layout_core(Graph g[static 1]) {
     }
 #endif
     /* dagre-faithful path (makeSpaceForEdgeLabels always doubles minlen, nesting-graph ranking, dagre order) */
-    const bool drank = g->order_mode != MMD_ORDER_FAST && S <= DAGRE_ORDER_MAX_S &&
-                       (g->order_mode == MMD_ORDER_DAGRE || N <= DAGRE_RANK_MAX_N);
+    const bool drank = dagre_mode(g);
     for (size_t e = 0; e < E; e++) mlen[e] = g->elen[e] * (has_labels || drank ? 2 : 1);
     double ranksep = has_labels || drank ? g->rank_sep / 2 : g->rank_sep;
 
@@ -1326,9 +1327,8 @@ static mmd_status layout_core(Graph g[static 1]) {
     L.lay = ANEW(A, int32_t, V); L.loff = ANEW(A, uint32_t, L.R + 2); L.dummy = ANEW(A, uint8_t, V);
     L.w = ANEW(A, double, V); L.h = ANEW(A, double, V); L.x = ANEW(A, double, V); L.bc = ANEW(A, double, V);
     L.poff = ANEW(A, uint32_t, V + 2); L.soff = ANEW(A, uint32_t, V + 2);
-    int32_t *dedge = ANEW(A, int32_t, D + 1);
     if (!L.rank || !L.cl || !L.pos || !L.lay || !L.loff || !L.dummy || !L.w || !L.h || !L.x || !L.bc ||
-        !L.poff || !L.soff || !dedge)
+        !L.poff || !L.soff)
         return MMD_ERR_NOMEM;
     for (size_t v = 0; v < N; v++) {
         bool hid = g->nflags[v] & NF_HIDDEN;
@@ -1367,7 +1367,6 @@ static mmd_status layout_core(Graph g[static 1]) {
             L.rank[d] = rank[u] + k;
             L.cl[d] = lca;
             L.dummy[d] = 1;
-            dedge[d - N] = (int32_t)e;
             bool lab = has_labels && g->elw[e] > 0 && k == LABK(e, span);
             L.w[d] = lab ? (horiz ? g->elh[e] : g->elw[e]) : 0;
             L.h[d] = lab ? (horiz ? g->elw[e] : g->elh[e]) : 0;
@@ -1484,10 +1483,10 @@ static mmd_status layout_core(Graph g[static 1]) {
      * declaration order (flowDb pushes subgraphs reversed), then its direct members. Seed every layer with
      * that hierarchy order (stable on the DFS order within a cluster); sweeps then move by barycenters. */
     if (S && !use_dagre) {
-        uint32_t *post = ANEW(A, uint32_t, S + 1), *cst = ANEW(A, uint32_t, S + 1), *kc = ANEW(A, uint32_t, 2 * S + 3);
-        int32_t *kid = ANEW(A, int32_t, S + 1), *sib = ANEW(A, int32_t, S + 1), *tmpl = ANEW(A, int32_t, placed + 1);
+        uint32_t *post = ANEW(A, uint32_t, S + 1), *cst = ANEW(A, uint32_t, S + 1);
+        int32_t *kid = ANEW(A, int32_t, S + 1), *sib = ANEW(A, int32_t, S + 1);
         uint8_t *done = ANEW(A, uint8_t, S + 1);
-        if (!post || !cst || !kc || !kid || !sib || !tmpl || !done) return MMD_ERR_NOMEM;
+        if (!post || !cst || !kid || !sib || !done) return MMD_ERR_NOMEM;
         int32_t rootk = NONE;
         for (size_t c = 0; c < S; c++) kid[c] = NONE;
         for (size_t c = 0; c < S; c++) { /* prepend in increasing index -> lists end up in decreasing order */
@@ -1512,7 +1511,6 @@ static mmd_status layout_core(Graph g[static 1]) {
             }
         }
         const uint32_t KMAX = 2 * (uint32_t)S + 2;
-        memset(kc, 0, (KMAX + 1) * sizeof *kc);
 #define HKEY(v) (L.cl[v] == NONE ? KMAX - 1 : post[L.cl[v]])
         for (size_t r = 0; r < R; r++) {
             size_t a0 = L.loff[r], n0 = L.loff[r + 1] - a0;
@@ -2914,10 +2912,6 @@ typedef struct LoopSave {
     int32_t *nparent;
 } LoopSave;
 
-static bool loop_dagre(const Graph g[static 1]) {
-    return g->order_mode != MMD_ORDER_FAST && g->ns <= DAGRE_ORDER_MAX_S &&
-           (g->order_mode == MMD_ORDER_DAGRE || g->nn <= DAGRE_RANK_MAX_N);
-}
 
 static bool is_loop(const Graph g[static 1], size_t e) {
     int32_t a = g->efrom[e];
@@ -2927,7 +2921,7 @@ static bool is_loop(const Graph g[static 1], size_t e) {
 #define LGROW(T, f, n) do { T *t_ = ANEW(A, T, (n) + 1); if (!t_) return MMD_ERR_NOMEM; memcpy(t_, sv->f, N * sizeof *t_); g->f = t_; } while (0)
 static mmd_status loops_expand(Graph g[static 1], LoopSave sv[static 1]) {
     *sv = (LoopSave){};
-    if (!loop_dagre(g)) return MMD_OK;
+    if (!dagre_mode(g)) return MMD_OK;
     size_t K = 0, N = g->nn, E = g->ne;
     for (size_t e = 0; e < E; e++) K += is_loop(g, e);
     if (!K) return MMD_OK;

@@ -8,14 +8,12 @@ static double ns_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, 
 #endif
 
 typedef struct NS {
-    size_t N, E;
     const int32_t *eu, *ev, *minlen;
-    const uint8_t *valid;
     int32_t *rank;
     const uint32_t *ioff, *iidx; /* incidence CSR */
     uint8_t *intree_e, *intree_v;
     int32_t *pe;    /* parent edge of node in tree, -1 for root */
-    int32_t *low, *lim, *pre;
+    int32_t *low, *lim;
     int64_t *cut;   /* per edge, valid for tree edges */
     uint32_t *stk, *it, *order;
     const int32_t *comp; size_t nc; /* nodes of current component */
@@ -51,7 +49,6 @@ static void low_lim(NS s[static 1], int32_t root, int32_t next, size_t pos) {
     s->stk[sp++] = (uint32_t)root;
     s->it[root] = s->ioff[root];
     s->low[root] = next;
-    s->pre[root] = (int32_t)no;
     s->order[no++] = (uint32_t)root;
     while (sp) {
         int32_t v = (int32_t)s->stk[sp - 1];
@@ -63,7 +60,6 @@ static void low_lim(NS s[static 1], int32_t root, int32_t next, size_t pos) {
             s->pe[w] = (int32_t)e;
             s->it[w] = s->ioff[w];
             s->low[w] = next;
-            s->pre[w] = (int32_t)no;
             s->order[no++] = (uint32_t)w;
             s->stk[sp++] = (uint32_t)w;
             pushed = true;
@@ -167,9 +163,6 @@ static int32_t tree_update(NS s[static 1], int32_t v, int32_t w, int64_t cv, boo
     return v;
 }
 
-static inline bool is_desc(const NS s[static 1], int32_t v, int32_t root) {
-    return s->low[root] <= s->lim[v] && s->lim[v] <= s->lim[root];
-}
 
 static void run_component(NS s[static 1], size_t max_iter) {
 #ifdef MMD_PROFILE
@@ -245,7 +238,7 @@ static void run_component(NS s[static 1], size_t max_iter) {
             int32_t x = (int32_t)s->order[i];
             for (uint32_t k = s->ioff[x]; k < s->ioff[x + 1]; k++) {
                 uint32_t e = s->iidx[k];
-                if (flip == is_desc(s, s->eu[e], tail) && flip != is_desc(s, s->ev[e], tail)) {
+                if (flip == in_sub(s, s->eu[e], tail) && flip != in_sub(s, s->ev[e], tail)) {
                     int32_t sl = slack(s, e);
                     if (sl < best || (sl == best && e < fe)) { best = sl; fe = e; }
                 }
@@ -253,7 +246,7 @@ static void run_component(NS s[static 1], size_t max_iter) {
         }
         if (fe == UINT32_MAX) break;
         int32_t fu = s->eu[fe], fw = s->ev[fe];
-        int32_t sh = is_desc(s, fu, tail) ? best : -best;
+        int32_t sh = in_sub(s, fu, tail) ? best : -best;
         if (sh)
             for (size_t i = 0; i < sn; i++) s->rank[s->order[i]] += sh;
         int64_t cv = s->cut[le];
@@ -276,17 +269,17 @@ static void run_component(NS s[static 1], size_t max_iter) {
 bool network_simplex(Arena A[restrict static 1], size_t N, size_t E, const int32_t *restrict eu, const int32_t *restrict ev,
                      const int32_t *restrict minlen, const uint8_t *restrict valid, const uint8_t *restrict hidden,
                      int32_t *restrict rank, size_t max_iter) {
-    NS s = {.N = N, .E = E, .eu = eu, .ev = ev, .minlen = minlen, .valid = valid, .rank = rank};
+    NS s = {.eu = eu, .ev = ev, .minlen = minlen, .rank = rank};
     uint32_t *ioff = ANEW(A, uint32_t, N + 1), *iidx = ANEW(A, uint32_t, 2 * E + 1);
     uint32_t *fill = ANEW(A, uint32_t, N + 1);
     s.intree_e = ANEW(A, uint8_t, E + 1); s.intree_v = ANEW(A, uint8_t, N + 1);
-    s.pre = ANEW(A, int32_t, N + 1); s.pe = ANEW(A, int32_t, N + 1); s.low = ANEW(A, int32_t, N + 1); s.lim = ANEW(A, int32_t, N + 1);
+    s.pe = ANEW(A, int32_t, N + 1); s.low = ANEW(A, int32_t, N + 1); s.lim = ANEW(A, int32_t, N + 1);
     s.cut = ANEW(A, int64_t, E + 1);
     s.stk = ANEW(A, uint32_t, N + 1); s.it = ANEW(A, uint32_t, N + 1); s.order = ANEW(A, uint32_t, N + 1);
     int32_t *comp = ANEW(A, int32_t, N + 1);
     uint32_t *cedges = ANEW(A, uint32_t, E + 1);
     uint8_t *seen = ANEW(A, uint8_t, N + 1), *eseen = ANEW(A, uint8_t, E + 1);
-    if (!ioff || !iidx || !fill || !s.intree_e || !s.intree_v || !s.pre || !s.pe || !s.low || !s.lim || !s.cut ||
+    if (!ioff || !iidx || !fill || !s.intree_e || !s.intree_v || !s.pe || !s.low || !s.lim || !s.cut ||
         !s.stk || !s.it || !s.order || !comp || !cedges || !seen || !eseen)
         return false;
     memset(ioff, 0, (N + 1) * sizeof *ioff);
