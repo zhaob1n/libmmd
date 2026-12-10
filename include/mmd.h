@@ -159,7 +159,8 @@ typedef enum mmd_shape : unsigned char {
 } mmd_shape;
 /* dir: TB, TD, BT, LR or RL */
 MMD_API void mmd_flow_begin(mmd_writer *w, const char *dir);
-/* label nullptr: the id is the label; '\n' breaks lines */
+/* label nullptr: the id is the label (written bare for RECT, quoted as the label for other shapes);
+ * '\n' breaks lines */
 MMD_API void mmd_flow_node(mmd_writer *w, const char *id, const char *label, mmd_shape shape);
 MMD_API void mmd_flow_edge(mmd_writer *w, const char *from, const char *to, const char *label);
 
@@ -202,7 +203,8 @@ enum { MMD_TASK_DONE = 1u, MMD_TASK_ACTIVE = 2u, MMD_TASK_CRIT = 4u, MMD_TASK_MI
 MMD_API void mmd_gantt_task(mmd_writer *w, const char *name, const char *id, unsigned flags, const char *start,
                             double days);
 
-/* stateDiagram-v2; dir: nullptr, TB, BT, LR or RL. A state id nullptr is [*]. */
+/* stateDiagram-v2; dir: nullptr, TB, BT, LR or RL. A nullptr state id is [*] in a transition;
+ * mmd_state/mmd_state_group/mmd_state_note refuse it. */
 MMD_API void mmd_state_begin(mmd_writer *w, const char *dir);
 /* label: the displayed name ('\n' breaks lines), or nullptr for the id */
 MMD_API void mmd_state(mmd_writer *w, const char *id, const char *label);

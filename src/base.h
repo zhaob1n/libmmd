@@ -93,6 +93,10 @@ static inline size_t scan_xml_plain(size_t n, const char s[static n], size_t i) 
 #endif
 
 static inline bool is_sp(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+/* ASCII word byte [0-9A-Za-z_]; bytes >= 0x80 are not word bytes here (scan_id admits them, this does not) */
+static inline bool is_word_byte(unsigned char c) {
+    return c == '_' || (unsigned)(c - '0') < 10u || (unsigned)((c | 32) - 'a') < 26u;
+}
 static inline Str str_trim(Str s) {
     while (s.n && (is_sp(s.p[0]) || s.p[0] == '\n')) s.p++, s.n--;
     while (s.n && (is_sp(s.p[s.n - 1]) || s.p[s.n - 1] == '\n')) s.n--;
@@ -114,16 +118,6 @@ static inline bool str_starts(Str s, Str pre) { return s.n >= pre.n && memcmp(s.
 /* s[i, j); callers guarantee i <= j <= s.n */
 static inline Str str_sub(Str s, size_t i, size_t j) { return (Str){.p = s.p + i, .n = j - i}; }
 static inline Str str_from(Str s, size_t i) { return (Str){.p = s.p + i, .n = s.n - i}; }
-/* [b, e) within one string */
-static inline Str str_span(const char *b, const char *e) { return (Str){.p = b, .n = (size_t)(e - b)}; }
-/* split at the first c: *head before it, *tail after it; false (outputs untouched) when absent */
-static inline bool str_split(Str s, char c, Str head[static 1], Str tail[static 1]) {
-    const char *m = s.n ? memchr(s.p, c, s.n) : nullptr;
-    if (!m) return false;
-    *head = str_span(s.p, m);
-    *tail = str_span(m + 1, s.p + s.n);
-    return true;
-}
 
 /* ---- arena ---- */
 typedef struct ArenaBlock ArenaBlock;
@@ -179,6 +173,43 @@ void arena_reset(Arena a[static 1]);
 #define STR_CAT(a, ...) str_cat((a), countof(((const Str[]){__VA_ARGS__})), (const Str[]){__VA_ARGS__})
 
 #define ANEW(a, T, n) arena_alloc_array((a), (n), sizeof(T), alignof(T))
+
+/* ---- Str index: Str keys (in a caller-owned array) -> position, by open addressing ----
+ * Slots hold position+1 (0 = empty); cap is a power of two, load <= 1/2. The first of any
+ * duplicate keys wins, matching a linear scan. ix->n counts the keys indexed so far: keys are
+ * appended to the caller's array first, then stridx_add() indexes keys[ix->n]. */
+typedef struct StrIdx {
+    uint32_t *t;
+    size_t cap, n;
+} StrIdx;
+/* 8 bytes a step; as well spread as FNV-1a and faster on ids longer than a few bytes */
+[[nodiscard]] static inline uint64_t hash_str(Str s) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ s.n;
+    size_t i = 0;
+    for (; i + 8 <= s.n; i += 8) {
+        uint64_t w;
+        memcpy(&w, s.p + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    uint64_t t = 0;
+    for (size_t k = 0; i < s.n; i++, k++) t |= (uint64_t)(unsigned char)s.p[i] << (k * 8);
+    h = (h ^ t) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 29);
+}
+/* position of id among keys[0..ix->n), or -1; inline: it is the parsers' per-reference lookup */
+static inline int32_t stridx_find(const StrIdx ix[static 1], const Str *keys, Str id) {
+    if (!ix->cap) return -1;
+    for (size_t h = hash_str(id) & (ix->cap - 1);; h = (h + 1) & (ix->cap - 1)) {
+        uint32_t e = ix->t[h];
+        if (!e) return -1;
+        if (str_eq(keys[e - 1], id)) return (int32_t)e - 1;
+    }
+}
+/* index keys[idx] (idx == ix->n, already stored in the caller's array); false on OOM */
+[[nodiscard]] bool stridx_add(Arena a[static 1], StrIdx ix[static 1], const Str *keys, size_t idx);
+/* rebuild from keys[0..n); false (old table kept) on OOM */
+[[nodiscard]] bool stridx_rebuild(Arena a[static 1], StrIdx ix[static 1], size_t n, const Str *keys);
 
 /* typed growable vector living in an arena */
 #define VEC(T) struct { T *v; size_t n, cap; }
@@ -254,6 +285,15 @@ size_t num_shortest(double a, char dig[static 17], int e[static 1]);
  * NUL-terminated; returns the length (at most 25). */
 size_t fmt_js(double v, char out[static 32]);
 void buf_xml(Buf b[restrict static 1], Str s); /* XML-escape text, handles mermaid #entity; */
+/* Escape s as an XML attribute value: & < > " ' are replaced (&#39; for '), control bytes and DEL dropped */
+void buf_xml_attr(Buf b[restrict static 1], Str s);
+/* HTML named entity -> code point (0 if unknown); defined in base.c */
+uint32_t ent_lookup(size_t n, const char s[static n]);
+/* Next item of a sep-separated list: sep inside "…", '…' or (…) does not split, items are trimmed,
+ * leading and repeated seps are skipped (no empty items). Advances list past the item and its sep. */
+[[nodiscard]] bool str_next_item(Str list[static 1], char sep, Str item[static 1]);
+/* 1-based line/col (byte columns) of off in s[0..n); off is clamped to n */
+void src_line_col(size_t n, const char s[static n], size_t off, uint32_t line[static 1], uint32_t col[static 1]);
 
 #ifdef MMD_PROFILE
 /* per-phase cycle accounting: time since the previous mark is charged to name ("" just resets);

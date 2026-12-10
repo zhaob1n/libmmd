@@ -76,22 +76,11 @@ static Str generics(Arena A[static 1], Str s, bool ok[static 1]) {
     return v;
 }
 
-/* split "Name~T~" / "Name[\"Label\"]" / "Name:::css" into id and optional label */
+/* split "Name~T~" / "Name[\"Label\"]" / "Name:::css" into id and optional label (dg_ref_split
+ * does the bracket/class cut; the :::css tail is discarded here, as before) */
 static Str class_ref(CP p[static 1], Str s, Str label[static 1]) {
-    s = str_trim(s);
-    *label = (Str){};
-    for (size_t k = 0; k + 2 < s.n; k++)
-        if (s.p[k] == ':' && s.p[k + 1] == ':' && s.p[k + 2] == ':') { s.n = k; break; }
-    const char *b = memchr(s.p, '[', s.n);
-    if (b) {
-        Str in = {.p = b + 1, .n = s.n - (size_t)(b + 1 - s.p)};
-        if (in.n && in.p[in.n - 1] == ']') in.n--;
-        in = str_trim(in);
-        if (in.n >= 2 && in.p[0] == '"' && in.p[in.n - 1] == '"') in.p++, in.n -= 2;
-        *label = in;
-        s.n = (size_t)(b - s.p);
-    }
-    s = str_trim(s);
+    Str cls;
+    dg_ref_split(s, &s, label, &cls);
     if (s.n >= 2 && s.p[0] == '`' && s.p[s.n - 1] == '`') s.p++, s.n -= 2;
     const char *t = s.n ? memchr(s.p, '~', s.n) : nullptr;
     if (t && !label->n) { /* Name~T~: id is Name, label shows Name<T> */
@@ -219,6 +208,25 @@ static Str take_quoted_head(Str s[static 1]) {
     return (Str){};
 }
 
+/* first ':' outside quotes/brackets that is not part of ':::'; SIZE_MAX if none */
+static size_t find_colon(Str s) {
+    bool inq = false;
+    unsigned depth = 0;
+    for (size_t i = 0; i < s.n; i++) {
+        char ch = s.p[i];
+        if (inq) { if (ch == '"') inq = false; continue; }
+        if (ch == '"') { inq = true; continue; }
+        if (ch == '[') { depth++; continue; }
+        if (ch == ']') { if (depth) depth--; continue; }
+        if (depth) continue;
+        if (ch == ':') {
+            if (i + 2 < s.n && s.p[i + 1] == ':' && s.p[i + 2] == ':') { i += 2; continue; }
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
 static mmd_status parse(CP p[static 1], LineIt it[static 1]) {
     Graph *g = &p->g;
     Str line;
@@ -246,9 +254,8 @@ static mmd_status parse(CP p[static 1], LineIt it[static 1]) {
             g->dir = dg_dir(d);
             continue;
         }
-        if (str_starts(w, S("accTitle")) || str_starts(w, S("accDescr")) || str_eq(w, S("cssClass")) ||
-            str_eq(w, S("classDef")) || str_eq(w, S("style")) || str_eq(w, S("callback")) || str_eq(w, S("link")) ||
-            str_eq(w, S("click")))
+        if (str_eq(w, S("cssClass")) || str_eq(w, S("classDef")) || str_eq(w, S("style")) || str_eq(w, S("callback")) ||
+            str_eq(w, S("link")) || str_eq(w, S("click")))
             continue;
         if (str_eq(w, S("namespace"))) {
             Str r = rest;
@@ -349,19 +356,26 @@ static mmd_status parse(CP p[static 1], LineIt it[static 1]) {
             Str label, id = class_ref(p, (Str){.p = e, .n = line.n - ann.n}, &label);
             int32_t v = id.n ? cls(p, id) : NONE;
             if (v == NONE) return id.n ? MMD_ERR_NOMEM : cfail(p, off, "annotation needs a class");
+            if (label.n) {
+                bool ok;
+                g->nlabel[v] = label_normalize(p->A, label, &ok);
+                if (!ok) return MMD_ERR_NOMEM;
+            }
             mmd_status st = add_member(p, v, ann);
             if (st) return st;
             continue;
         }
         size_t s0, s1;
         Rel r;
-        if (find_rel(line, &s0, &s1, &r)) {
+        bool isrel = find_rel(line, &s0, &s1, &r);
+        size_t mc = find_colon(line);
+        if (isrel && (mc == SIZE_MAX || mc > s0)) {
             Str lhs = {.p = line.p, .n = s0}, rhs = {.p = line.p + s1, .n = line.n - s1};
             r.ca = take_quoted_tail(&lhs);
             r.cb = take_quoted_head(&rhs);
-            const char *c = memchr(rhs.p, ':', rhs.n);
+            size_t lc = find_colon(rhs);
             Str lab = {};
-            if (c) { lab = (Str){.p = c + 1, .n = rhs.n - (size_t)(c + 1 - rhs.p)}; rhs.n = (size_t)(c - rhs.p); }
+            if (lc != SIZE_MAX) { lab = (Str){.p = rhs.p + lc + 1, .n = rhs.n - lc - 1}; rhs.n = lc; }
             Str la, lb, ia = class_ref(p, lhs, &la), ib = class_ref(p, rhs, &lb);
             if (!ia.n || !ib.n) return cfail(p, off, "relation needs two classes");
             /* mermaid addRelation: a lollipop end (other end plain) is a bare interface label, one per relation */
@@ -377,15 +391,13 @@ static mmd_status parse(CP p[static 1], LineIt it[static 1]) {
             if (e == NONE || !VEC_PUSH(p->A, &p->rel, r)) return MMD_ERR_NOMEM;
             continue;
         }
-        /* "Name : member" */
-        const char *c = memchr(line.p, ':', line.n);
-        if (c && !(c + 2 < line.p + line.n && c[1] == ':' && c[2] == ':')) {
-            Str label, id = class_ref(p, (Str){.p = line.p, .n = (size_t)(c - line.p)}, &label);
+        if (mc != SIZE_MAX) { /* "Name : member" (its ':' precedes any relation operator) */
+            Str label, id = class_ref(p, (Str){.p = line.p, .n = mc}, &label);
             if (!id.n) return cfail(p, off, "expected class name before ':'");
             int32_t v = cls(p, id);
             if (v == NONE) return MMD_ERR_NOMEM;
             ref_label(g, v, label);
-            mmd_status st = add_member(p, v, (Str){.p = c + 1, .n = line.n - (size_t)(c + 1 - line.p)});
+            mmd_status st = add_member(p, v, (Str){.p = line.p + mc + 1, .n = line.n - mc - 1});
             if (st) return st;
             continue;
         }

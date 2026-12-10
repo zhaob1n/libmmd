@@ -6,6 +6,7 @@
  *          render every tests/docs/x/y.mmd with mermaid.js and rewrite tests/docs/mermaid_status.txt as
  *          sorted lines "path ok|fail"; exits 1 when mermaid-cli is not installed */
 #include <ctype.h>
+#include <unistd.h>
 
 #include "qa/qa.h"
 
@@ -48,6 +49,8 @@ static void extract(const char *src) {
         if (!strcmp(doc, "flowchart")) continue;
         size_t len, k = 0;
         char *s = qa_read(mds.v[i], &len);
+        char *dir = qa_fmt("tests/docs/%s", doc);
+        if (access(dir, F_OK) == 0) qa_rmtree(dir); /* drop NN.mmd left by a run whose doc had more examples */
         /* like re.finditer(r'^```mermaid(?:-example)?[ \t]*\n(.*?)^```', re.S | re.M) */
         for (const char *l = s; l < s + len;) {
             const char *body = opening(l), *close = nullptr;
@@ -62,7 +65,7 @@ static void extract(const char *src) {
             const char *nl = strchr(close, '\n');
             l = nl ? nl + 1 : s + len;
             if (flowchart(body, close)) continue;
-            char *dir = qa_fmt("tests/docs/%s", doc), *out = qa_fmt("%s/%02zu.mmd", dir, ++k);
+            char *out = qa_fmt("%s/%02zu.mmd", dir, ++k);
             qa_mkdirs(dir);
             qa_write(out, (size_t)(close - body), body);
             total++;

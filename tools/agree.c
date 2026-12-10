@@ -142,7 +142,13 @@ static void flow(qa_strs files[static 1]) {
         pts ref = {}, me = {};
         flow_pos(qa_read(m[f].svg, &len), &ref);
         qa_res r = ours(src);
+        if (r.code) {
+            fprintf(stderr, "%.*s: mmd failed (status %d): %s", name, base, r.code, r.err);
+            qa_res_free(&r);
+            continue;
+        }
         flow_pos(r.out, &me);
+        qa_res_free(&r);
         int X = left_right(qa_read(src, &len));
         size_t n = 0, ok = 0, okr = 0, t = 0;
         pt **k = qa_alloc((ref.n + 1) * sizeof *k), **o = qa_alloc((ref.n + 1) * sizeof *o);
@@ -179,8 +185,8 @@ static void flow(qa_strs files[static 1]) {
         printf("%-45.*s cross %zu/%zu  rankaxis %zu/%zu  err %.1f ex %.1f ey %.1f n %zu\n", name, base, ok, t,
                okr, t, err, ex, ey, n);
     }
-    printf("TOTAL cross %.4f rankaxis %.4f pairs %zu\n", (double)tot[0] / (double)tot[2],
-           (double)tot[1] / (double)tot[2], tot[2]);
+    printf("TOTAL cross %.4f rankaxis %.4f pairs %zu\n", (double)tot[0] / (double)(tot[2] ? tot[2] : 1),
+           (double)tot[1] / (double)(tot[2] ? tot[2] : 1), tot[2]);
     if (!ne) return;
     qsort(all, ne, sizeof *all, cmp_double);
     printf("RAW node-centre error (centroid-aligned, px): mean %.2f median %.2f p90 %.2f max %.2f n %zu\n",
@@ -189,6 +195,7 @@ static void flow(qa_strs files[static 1]) {
 
 /* ---- state ---- */
 
+static double num_or(const char *s) { return s ? strtod(s, nullptr) : 0; }
 static char *text(const xml_node e[static 1]) {
     qa_buf b = {};
     qa_put(&b, 0, "");
@@ -196,10 +203,6 @@ static char *text(const xml_node e[static 1]) {
     return b.p;
 }
 
-static bool ends_with(const char *s, const char *end) {
-    size_t n = strlen(s), k = strlen(end);
-    return n >= k && !strcmp(s + n - k, end);
-}
 
 /* the label in my-svg-state-LABEL-N */
 static char *state_id(const char *id) {
@@ -238,7 +241,7 @@ static void mermaid_walk(const xml_node e[static 1], double ox, double oy, pts d
     translate(xml_get(e, "transform"), o);
     if (xml_is(e, "g") && xml_has_class(e, "node")) {
         char *id = state_id(xml_get(e, "id"));
-        if (!id || ends_with(id, "_start") || ends_with(id, "_end")) return;
+        if (!id || qa_ends_with(id, "_start") || qa_ends_with(id, "_end")) return;
         if (xml_has_class(e, "statediagram-note")) {
             put(d, qa_fmt("NOTE:%s", text(e)), o[0], o[1]);
             return;
@@ -262,8 +265,8 @@ static void mermaid_walk(const xml_node e[static 1], double ox, double oy, pts d
         const xml_node *t = child(e, "g", "cluster-label");
         if (r)
             put(d, qa_fmt("C:%s", t ? text(t) : data_id),
-                o[0] + strtod(xml_get(r, "x"), nullptr) + strtod(xml_get(r, "width"), nullptr) / 2,
-                o[1] + strtod(xml_get(r, "y"), nullptr) + strtod(xml_get(r, "height"), nullptr) / 2);
+                o[0] + num_or(xml_get(r, "x")) + num_or(xml_get(r, "width")) / 2,
+                o[1] + num_or(xml_get(r, "y")) + num_or(xml_get(r, "height")) / 2);
     }
     for (const xml_node *c = e->child; c; c = c->next)
         if (c->name) mermaid_walk(c, o[0], o[1], d);
@@ -362,7 +365,13 @@ static void state(qa_strs files[static 1]) {
         pts theirs = {}, mine = {};
         mermaid_walk(doc->root, 0, 0, &theirs);
         qa_res r = ours(src);
+        if (r.code) {
+            fprintf(stderr, "%s: mmd failed (status %d): %s", src, r.code, r.err);
+            qa_res_free(&r);
+            continue;
+        }
         our_states(r.out, &mine);
+        qa_res_free(&r);
         pt **k = qa_alloc((theirs.n + 1) * sizeof *k), **o = qa_alloc((theirs.n + 1) * sizeof *o);
         size_t n = 0, nt = 0, agree[2] = {};
         for (size_t i = 0; i < theirs.n; i++) {
@@ -410,11 +419,18 @@ static void size(size_t top) {
         qa_res r = ours(files.v[f]);
         if (r.code != 0) {
             rows[n++] = (row){99, tag, "ERR"};
+            qa_res_free(&r);
             continue;
         }
         size_t len;
         double w, h, mw, mh;
-        if (!qa_svg_size(r.out, &w, &h) || !qa_svg_size(qa_read(m[f].svg, &len), &mw, &mh)) continue;
+        char *msvg = qa_read(m[f].svg, &len);
+        bool sized = qa_svg_size(r.out, &w, &h) && qa_svg_size(msvg, &mw, &mh);
+        free(msvg);
+        if (!sized) {
+            qa_res_free(&r);
+            continue;
+        }
         rows[n++] = (row){fabs(log((w / fmax(h, 1)) / (mw / mh))), tag,
                           qa_fmt("ours %.0fx%.0f mermaid %.0fx%.0f", w, h, mw, mh)};
         qa_res_free(&r);
@@ -425,7 +441,7 @@ static void size(size_t top) {
         d[i] = rows[i].d;
         if (i < top) printf("%6.2f %-28s %s\n", rows[i].d, rows[i].tag, rows[i].what);
     }
-    printf("n=%zu mean=%.3f\n", n, pysum(n, d) / (double)n);
+    printf("n=%zu mean=%.3f\n", n, n ? pysum(n, d) / (double)n : 0);
 }
 
 static const char usage[] = "usage: agree flow|state [--mmd BIN] [FILE...]\n       agree size [--mmd BIN] [N]";

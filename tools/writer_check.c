@@ -37,25 +37,17 @@ static bool starts(const char *s, const char *prefix) { return !strncmp(s, prefi
 
 /* ---- the text as Python saw it: code points, its \s and \w, html.unescape() ---- */
 static uint32_t next_cp(const char **p) {
-    const unsigned char *s = (const unsigned char *)*p;
-    uint32_t c = s[0];
-    size_t n = c < 0xc0 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    if (n > 1) c &= 0x3fu >> (n - 1);
-    size_t i = 1;
-    for (; i < n && (s[i] & 0xc0) == 0x80; i++) c = c << 6 | (s[i] & 0x3fu);
-    *p += i;
-    return c;
+    const char *s = *p;
+    uint32_t c = utf8_decode(strlen(s), (const uint8_t *)s, 0);
+    if (c != UINT32_MAX) { *p += utf8_len(c); return c; }
+    bool valid;
+    *p += utf8_step(strlen(s), (const uint8_t *)s, 0, &valid);
+    return (unsigned char)*s;
 }
 
 static void put_cp(qa_buf b[static 1], uint32_t c) {
-    char u[4];
-    size_t n = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-    if (n == 1) u[0] = (char)c;
-    else {
-        for (size_t i = n - 1; i; i--, c >>= 6) u[i] = (char)(0x80 | (c & 0x3f));
-        u[0] = (char)((0xf00u >> n) | c);
-    }
-    qa_put(b, n, u);
+    uint8_t u[4];
+    qa_put(b, utf8_encode(c, u), (const char *)u);
 }
 
 /* Python's str.isspace(), which re's \s matches */
@@ -86,17 +78,6 @@ static char *drop(const char *s, const char *del) {
     return b.p;
 }
 
-/* s with each `from` replaced by `to` */
-static char *replace(const char *s, const char *from, const char *to) {
-    qa_buf b = {};
-    qa_put(&b, 0, "");
-    for (const char *f; (f = strstr(s, from)); s = f + strlen(from)) {
-        qa_put(&b, (size_t)(f - s), s);
-        qa_puts(&b, to);
-    }
-    qa_puts(&b, s);
-    return b.p;
-}
 
 /* What html.unescape() makes of a character reference: the numeric ones in full (Python's mapping of
  * the windows-1252 range, U+FFFD, the code points it drops), and of the named ones those the text can
@@ -171,10 +152,73 @@ static char *strip_tags(const char *svg) {
     return b.p;
 }
 
+/* strip_tags with '\1' between text runs: one segment per element's text */
+static char *elem_tags(const char *svg) {
+    qa_buf b = {};
+    qa_put(&b, 0, "");
+    for (const char *s = svg; *s;) {
+        const char *gt = s[0] == '<' ? strchr(s + 1, '>') : nullptr, *end;
+        if (gt && starts(s, "<style") && (end = strstr(gt, "</style>"))) s = end + strlen("</style>"), qa_put(&b, 1, "\1");
+        else if (gt && gt > s + 1) s = gt + 1, qa_put(&b, 1, "\1");
+        else qa_put(&b, 1, s++);
+    }
+    return b.p;
+}
+
+/* segments joined by '\1', each unescaped and space-free like the whole-document text */
+static char *elem_text(const char *svg) {
+    char *joined = elem_tags(svg);
+    qa_buf b = {};
+    qa_put(&b, 0, "");
+    for (char *seg = joined;;) {
+        char *bar = strchr(seg, '\1');
+        if (bar) *bar = 0;
+        char *norm = drop_space(unescape(drop_space(seg, true)), false);
+        qa_puts(&b, norm);
+        free(norm);
+        if (!bar) break;
+        qa_put(&b, 1, "\1");
+        seg = bar + 1;
+    }
+    free(joined);
+    return b.p;
+}
+
+/* w drawn in one element: a substring of a single segment, not flanked by word characters
+ * (unless w itself starts or ends with one), so a short label cannot pass on another label's text */
+static bool has_elem(const char *elems, const char *w) {
+    size_t wn = strlen(w);
+    if (!wn) return true;
+    const char *p = w;
+    uint32_t fc = next_cp(&p);
+    const char *q = w;
+    uint32_t lc = 0;
+    while (*q) lc = next_cp(&q);
+    for (const char *seg = elems;;) {
+        const char *bar = strchr(seg, '\1'), *end = bar ? bar : seg + strlen(seg);
+        for (const char *hit = seg; (hit = memmem(hit, (size_t)(end - hit), w, wn)); hit++) {
+            bool lok = !py_word(fc) || hit == seg, rok = !py_word(lc) || hit + wn == end;
+            if (!lok) {
+                const char *t = seg;
+                uint32_t pc = 0;
+                while (t < hit) pc = next_cp(&t);
+                lok = !py_word(pc);
+            }
+            if (!rok) {
+                const char *t = hit + wn;
+                rok = !py_word(next_cp(&t));
+            }
+            if (lok && rok) return true;
+        }
+        if (!bar) return false;
+        seg = bar + 1;
+    }
+}
+
 /* mermaid hyphenates long sequence and data labels, at times inside an escape it then leaves
  * undecoded; it also shows '<' '>' as &lt; &gt; in gitGraph and xychart */
 static char *lenient(const char *raw) {
-    const char *s = replace(replace(drop(raw, "-"), "&amp;gt;", ">"), "&amp;lt;", "<");
+    const char *s = qa_replace(qa_replace(drop(raw, "-"), "&amp;gt;", ">"), "&amp;lt;", "<");
     /* re.sub(r'\ufb02\u00b0\u00b0(\d+)(?:\u00b6\u00df|;)', chr(digits), ...): mermaid's placeholder */
     static const char ph[] = "\ufb02\u00b0\u00b0", end[] = "\u00b6\u00df";
     qa_buf b = {};
@@ -191,7 +235,7 @@ static char *lenient(const char *raw) {
         } else qa_puts(&b, ph), f = d;
     }
     qa_puts(&b, s);
-    return drop_space(unescape(unescape(replace(b.p, end, ""))), false);
+    return drop_space(unescape(unescape(qa_replace(b.p, end, ""))), false);
 }
 
 /* re.search('[\x00-\x08\x0b-\x1f\ufb02\u00b0\u00b6]|#\\w*-|-;', raw): an escape mermaid hyphenated
@@ -209,33 +253,12 @@ static bool garbled(const char *raw) {
     return false;
 }
 
-/* Python's repr() of a str; printable is str.isprintable() for the characters these texts hold:
- * controls, the space separators but ' ', soft hyphen, formatting characters and private use not */
-static void put_repr(qa_buf b[static 1], const char *s) {
-    char q = strchr(s, '\'') && !strchr(s, '"') ? '"' : '\'';
-    qa_put(b, 1, &q);
-    for (const char *p = s; *p;) {
-        const char *at = p;
-        uint32_t c = next_cp(&p);
-        if (c == '\\' || c == (uint32_t)q) qa_putf(b, "\\%c", (char)c);
-        else if (c == '\t') qa_puts(b, "\\t");
-        else if (c == '\n') qa_puts(b, "\\n");
-        else if (c == '\r') qa_puts(b, "\\r");
-        else if (c < 0x20 || (c >= 0x7f && c <= 0xa0) || c == 0xad) qa_putf(b, "\\x%02x", c);
-        else if (c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) ||
-                 (c >= 0x205f && c <= 0x206f) || c == 0x3000 || (c >= 0xd800 && c <= 0xf8ff) || c == 0xfeff ||
-                 (c >= 0xfff9 && c <= 0xfffb))
-            qa_putf(b, "\\u%04x", c);
-        else qa_put(b, (size_t)(p - at), at);
-    }
-    qa_put(b, 1, &q);
-}
 
 static void put_list(qa_buf b[static 1], const qa_strs l[static 1]) {
     qa_puts(b, "[");
     for (size_t i = 0; i < l->n; i++) {
         if (i) qa_puts(b, ", ");
-        put_repr(b, l->v[i]);
+        qa_put_repr(b, l->v[i]);
     }
     qa_puts(b, "]");
 }
@@ -327,10 +350,11 @@ int main(int argc, char *argv[]) {
         }
         char *raw = drop_space(strip_tags(qa_read(res[i].svg, &len)), true);
         char *got = drop_space(unescape(raw), false), *loose = nullptr, *got_ = md_id ? drop(got, "_*") : nullptr;
+        char *elems = elem_text(qa_read(res[i].svg, &len));
         qa_strs lost = {};
         for (size_t j = 0; j < want.n; j++) {
             const char *w = want.v[j];
-            if (strstr(got, w)) continue;
+            if (has_elem(elems, w)) continue;
             if (!loose) loose = lenient(raw);
             if (strstr(loose, drop(w, "-")) || (md && strstr(got, drop(w, "\\"))) ||
                 (md_id && strstr(got_, drop(w, "_*"))))
@@ -348,7 +372,7 @@ int main(int argc, char *argv[]) {
                 const char *cut = got;
                 for (size_t k = 0; k < 300 && *cut; k++) next_cp(&cut);
                 qa_puts(&why, " in ");
-                put_repr(&why, strndup(got, (size_t)(cut - got)));
+                qa_put_repr(&why, strndup(got, (size_t)(cut - got)));
             }
             qa_room(bads, nbad, cap);
             bads[nbad] = (bad){"MISSING", name, src, why.p, nbad};

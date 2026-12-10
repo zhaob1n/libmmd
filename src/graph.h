@@ -76,9 +76,8 @@ typedef struct Graph {
     VEC(LinkStyle) linkstyles;
     VEC(double) pts; /* x,y pairs */
 
-    /* intern table: node id -> index+1 */
-    uint32_t *htab;
-    size_t hcap;
+    /* intern indexes: node and subgraph id -> position (StrIdx in base.h) */
+    StrIdx nidx, sidx;
 } Graph;
 
 enum { NF_DEFINED = 1u, NF_HIDDEN = 2u, NF_SUBREF = 4u, NF_FIXED = 8u /* size preset (cluster proxy) */, NF_PROXY = 16u /* stands in for an isolated cluster */ };
@@ -96,7 +95,14 @@ int32_t graph_find(const Graph g[static 1], Str id);
 /* node index of id, added (rect, label = id, no parent, sizes 0) if new: *fresh says so; NONE on OOM */
 int32_t graph_intern(Graph g[static 1], Str id, bool *fresh);
 
-/* subgraph index of id, or NONE */
+/* Index sid[s] (already stored, s == sidx.n) in the subgraph index; false on OOM. Every append
+ * to sid[]/ns must go through this (or graph_sg_reindex after a compaction), so the index is
+ * always in sync and lookups never mutate. */
+[[nodiscard]] bool graph_sg_add(Graph g[static 1], size_t s);
+/* Rebuild the subgraph index from sid[0..ns); false (old table kept) on OOM */
+[[nodiscard]] bool graph_sg_reindex(Graph g[static 1]);
+/* subgraph index of id, or NONE (plain const hash lookup; sid[] appends go through graph_sg_add,
+ * compactions through graph_sg_reindex, so the index is always in sync) */
 int32_t graph_find_sg(const Graph g[static 1], Str id);
 /* append a style declaration list (',' joined; trailing ';' dropped) / a class name (' ' joined) */
 [[nodiscard]] bool graph_add_css(Arena a[static 1], Str dst[static 1], Str add);
@@ -126,6 +132,13 @@ uint8_t flow_curve_kind(Str name);
 /* self-loop k (0-based, nested outward) on the right side of a node: cubic with both controls at +r,
  * so it bulges SELFLOOP_BULGE*r beyond the node side */
 static inline double selfloop_r(unsigned k) { return 40 + 18 * (double)k; }
+/* nesting index of self-loop e: the number of earlier self-loops on the same node */
+static inline unsigned selfloop_index(const Graph g[static 1], size_t e) {
+    int32_t v = g->efrom[e];
+    unsigned k = 0;
+    for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
+    return k;
+}
 static inline double selfloop_u(unsigned k) { return 20 + 8 * (double)k; }
 constexpr double SELFLOOP_BULGE = 0.75;
 constexpr double SELFLOOP_GAP = 6;

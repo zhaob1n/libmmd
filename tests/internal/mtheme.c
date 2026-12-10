@@ -10,6 +10,7 @@
 
 static const char *const NAMES[] = {[MT_DEFAULT] = "default", [MT_BASE] = "base", [MT_DARK] = "dark",
                                     [MT_FOREST] = "forest", [MT_NEUTRAL] = "neutral"};
+static_assert(countof(NAMES) == MT_NEUTRAL + 1);
 enum { MAXL = 4096 };
 static char *lines[1 << 17];
 static size_t nlines;
@@ -56,8 +57,11 @@ int main(int argc, char **argv) {
     while (nlines < countof(lines) && fgets(buf, sizeof buf, in)) {
         buf[strcspn(buf, "\n")] = 0;
         lines[nlines++] = strdup(buf);
+        if (!lines[nlines - 1]) return 1;
     }
+    bool rerr = ferror(in) != 0 || nlines == countof(lines);
     fclose(in);
+    if (rerr || !nlines) { fputs("mtheme: cannot read cases file\n", stderr); return 1; }
     Ref ref[countof(NAMES)] = {};
     unsigned blocks = 0, checks = 0, bad = 0;
     AUTO_ARENA Arena a = {};
@@ -68,10 +72,12 @@ int main(int argc, char **argv) {
         MThemeId id = 0;
         while (id < countof(NAMES) && strcmp(NAMES[id], th)) id++;
         if (id == countof(NAMES)) { printf("bad theme %s\n", th); return 1; }
+        if (nov > 64 || i + 1 + nov > nlines) { printf("bad override count %zu at line %zu\n", nov, i + 1); return 1; }
         size_t head = i++;
         Str ks[64], vs[64];
         for (size_t j = 0; j < nov; j++, i++) {
             char *tab = strchr(lines[i], '\t');
+            if (!tab) { printf("bad override line %zu: %s\n", i + 1, lines[i]); return 1; }
             ks[j] = (Str){.p = lines[i], .n = (size_t)(tab - lines[i])}, vs[j] = str(tab + 1);
         }
         size_t e = i;
@@ -94,6 +100,7 @@ int main(int argc, char **argv) {
             const char *k = first ? lines[i + j] : r->k[j], *want;
             if (first) {
                 char *tab = strchr(lines[i + j], '\t');
+                if (!tab) { printf("bad line %zu: %s\n", i + j + 1, lines[i + j]); return 1; }
                 r->k[j] = strndup(lines[i + j], (size_t)(tab - lines[i + j])), r->v[j] = tab + 1;
                 k = r->k[j];
             }
@@ -106,18 +113,19 @@ int main(int argc, char **argv) {
             Str got = mtheme_get(t, str(k));
             checks++;
             if (want ? !str_eq(got, str(want)) : got.n > 0)
-                if (bad++ < 40) printf("FAIL %s [%s]: %s = \"%.*s\", mermaid \"%s\"\n", lines[head], nov ? ks[0].p : "", k, (int)got.n, got.p, want ? want : "(undefined)");
+                if (bad++ < 40) printf("FAIL %s [%s]: %s = \"%.*s\", mermaid \"%s\"\n", lines[head], nov ? ks[0].p : "", k, (int)got.n, got.p ? got.p : "", want ? want : "(undefined)");
         }
         for (size_t m = i; m < e && !first; m++) { /* variables the reference lacks */
             if (lines[m][0] == '-') continue;
             char *tab = strchr(lines[m], '\t');
+            if (!tab) { printf("bad line %zu: %s\n", m + 1, lines[m]); return 1; }
             Str k = {.p = lines[m], .n = (size_t)(tab - lines[m])};
             bool known = false;
             for (size_t j = 0; j < r->n && !known; j++) known = str_eq(str(r->k[j]), k);
             if (known) continue;
             Str got = mtheme_get(t, k);
             checks++;
-            if (!str_eq(got, str(tab + 1)) && bad++ < 40) printf("FAIL %s: %.*s = \"%.*s\", mermaid \"%s\"\n", lines[head], (int)k.n, k.p, (int)got.n, got.p, tab + 1);
+            if (!str_eq(got, str(tab + 1)) && bad++ < 40) printf("FAIL %s: %.*s = \"%.*s\", mermaid \"%s\"\n", lines[head], (int)k.n, k.p, (int)got.n, got.p ? got.p : "", tab + 1);
         }
         i = e;
     }
@@ -127,5 +135,5 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < nlines; i++) free(lines[i]);
     printf("mtheme: %u override sets, %u values, %u failed\n", blocks, checks, bad);
-    return bad != 0;
+    return bad != 0 || blocks == 0 || checks == 0;
 }

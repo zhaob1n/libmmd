@@ -19,11 +19,8 @@ constexpr char CSS[] =
     "#mermaid .pl{font-size:12px;fill:#131300;}#mermaid .ttl{font-size:20px;}";
 
 static void parse_style(Str s, QStyle st[static 1]) {
-    while (s.n) {
-        const char *c = memchr(s.p, ',', s.n);
-        size_t k = c ? (size_t)(c - s.p) : s.n;
-        Str kv = str_trim((Str){.p = s.p, .n = k});
-        s = c ? (Str){.p = c + 1, .n = s.n - k - 1} : (Str){};
+    Str kv;
+    while (str_next_item(&s, ',', &kv)) {
         const char *col = memchr(kv.p, ':', kv.n);
         if (!col) continue;
         Str key = str_trim((Str){.p = kv.p, .n = (size_t)(col - kv.p)});
@@ -76,7 +73,6 @@ DIAG_FN(quadrant_render) {
         Str rest = line, w = dg_word(&rest);
         rest = str_trim(rest);
         if (str_eq(w, S("title"))) { title = rest; continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("x-axis"))) { axis_pair(rest, &xl, &xh); continue; }
         if (str_eq(w, S("y-axis"))) { axis_pair(rest, &yl, &yh); continue; }
         if (w.n == 10 && str_starts(w, S("quadrant-")) && w.p[9] >= '1' && w.p[9] <= '4') { q[w.p[9] - '1'] = rest; continue; }
@@ -134,6 +130,7 @@ DIAG_FN(quadrant_render) {
     bool yax = yl.n || yh.n, xax = xl.n || xh.n;
     double ox = X0 + (yax ? 30 : 0), oy = Y0 + (title.n ? 20 : 0);
     BBox bb = {0, 0, ox + SW + 30, oy + SH + (xax ? 40 : 10)};
+    if (title.n) { BBox tb = dg_tbox(title, 20, 30, ox + SW / 2, 30, true, "middle", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
     if (!buf_reserve(out, 4096 + pts.n * 400)) return MMD_ERR_NOMEM;
     DG_HEAD(out, bb, 4, "quadrantChart", CSS);
     if (title.n) dg_text(out, title, 20, ox + SW / 2, 30, "middle", "ttl");
@@ -162,16 +159,18 @@ DIAG_FN(quadrant_render) {
     dg_line(out, ox, oy + v, ox + SW, oy + v, "in");
     dg_rect(out, ox, oy, SW, SH, 0, "bd");
     if (xax) {
-        if (xh.n) {
+        if (xl.n && xh.n) {
             dg_text(out, xl, 16, ox + h / 2, oy + SH + 20, "middle", "al");
             dg_text(out, xh, 16, ox + h + h / 2, oy + SH + 20, "middle", "al");
-        } else dg_text(out, xl, 16, ox + h, oy + SH + 20, "middle", "al");
+        } else if (xh.n) dg_text(out, xh, 16, ox + h + h / 2, oy + SH + 20, "middle", "al");
+        else dg_text(out, xl, 16, ox + h, oy + SH + 20, "middle", "al");
     }
     if (yax) {
         double yc[2] = {oy + v + v / 2, oy + v / 2};
         Str ys[2] = {yl, yh};
-        for (int i = 0; i < (yh.n ? 2 : 1); i++) {
-            double cy = yh.n ? yc[i] : oy + v, cx = ox - 18;
+        for (int i = 0; i < 2; i++) {
+            if (!ys[i].n) continue;
+            double cy = yl.n && yh.n ? yc[i] : yh.n ? yc[1] : oy + v, cx = ox - 18;
             buf_lit(out, "<text class=\"al\" text-anchor=\"middle\" dominant-baseline=\"central\" transform=\"translate(");
             buf_num(out, cx); buf_ch(out, ','); buf_num(out, cy); buf_lit(out, ") rotate(-90)\">");
             buf_xml(out, ys[i]);

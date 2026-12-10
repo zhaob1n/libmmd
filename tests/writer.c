@@ -6,10 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdcountof.h>
 
 #include "mmd.h"
-
-#define countof(a) (sizeof(a) / sizeof *(a))
+#include "qa/qa.h"
 
 typedef enum Ctx { STR, TEXT, CSV, ID } Ctx;
 typedef struct Case {
@@ -227,7 +227,7 @@ static bool csv_ok(const char *s) {
 }
 
 /* 0 ok, 1 refused as expected, -1 failure */
-static int one(const Case c[static 1], const char *label, bool verbose) {
+static int one(const Case c[static 1], const char *label) {
     mmd_writer *w = mmd_writer_new();
     mmd_w_raw(w, c->pre);
     if (c->ctx == STR) mmd_w_str(w, label, c->flags);
@@ -241,13 +241,14 @@ static int one(const Case c[static 1], const char *label, bool verbose) {
     const char *src;
     size_t n;
     bool refused = mmd_writer_text(w, &src, &n, nullptr) != MMD_OK;
+    /* classes that must be refused: a line break where breaks are not drawn, a bad CSV field, an emoji id */
+    bool must_refuse = (strchr(label, '\n') && !(c->flags & MMD_W_BR)) || (c->ctx == CSV && !csv_ok(label)) ||
+                       (c->ctx == ID && strstr(label, "😀"));
     int r = 0;
-    if (refused) {
-        r = (strchr(label, '\n') && !(c->flags & MMD_W_BR)) || (c->ctx == CSV && !csv_ok(label)) ||
-            (c->ctx == ID && strstr(label, "😀")) ? 1 : -1;
-    } else if (st) {
-        r = -1;
-    } else {
+    if (must_refuse && !refused) r = -1;
+    else if (refused) r = must_refuse ? 1 : -1;
+    else if (st) r = -1;
+    else {
         char want[256];
         snprintf(want, sizeof want, "%s", label);
         squeeze(want);
@@ -255,7 +256,7 @@ static int one(const Case c[static 1], const char *label, bool verbose) {
         r = strstr(svgt, want) ? 0 : -1;
         dump(c->name, src, 1, &label);
     }
-    if (r < 0 && verbose) {
+    if (r < 0) {
         printf("FAIL %s: label \"", c->name);
         for (const char *p = label; *p; p++) printf(*p == '\n' ? "\\n" : "%c", *p);
         printf("\": %s\n", refused ? "refused" : st ? e.message : "not in the SVG");
@@ -281,7 +282,7 @@ static int roundtrip(unsigned iters) {
                 }
                 if (part < 2) strcat(label, part ? "Wk" : "Zq");
             }
-            int r = one(c, label, true);
+            int r = one(c, label);
             total++;
             if (r > 0) refused++;
             if (r < 0) cbad++;
@@ -533,7 +534,7 @@ static int numbers(unsigned iters) {
         case 0: v = (double)rnd(100000) / 100; break;                        /* typical data */
         case 1: v = ldexp((double)(rng >> 11), (int)rnd(200) - 150) * (rnd(2) ? 1 : -1); break; /* any magnitude */
         case 2: v = (double)rnd(1000) * pow(10, (int)rnd(40) - 20); break;
-        default: memcpy(&v, &rng, sizeof v); if (!isfinite(v)) continue; rnd(2); break;    /* raw bits */
+        default: memcpy(&v, &rng, sizeof v); if (!isfinite(v)) continue; break;    /* raw bits */
         }
         mmd_writer_reset(w);
         mmd_w_num(w, v);
@@ -572,7 +573,7 @@ static int numbers(unsigned iters) {
 }
 
 /* the error sticks: later calls are no-ops, line:col points at the rejected value, reset clears it */
-enum { NBAD = 30 };
+enum { NBAD = 39 };
 static void bad_call(mmd_writer *w, int k) {
     switch (k) {
     case 0: mmd_w_id(w, "a b"); break;
@@ -605,27 +606,40 @@ static void bad_call(mmd_writer *w, int k) {
     case 27: mmd_er_attr(w, "string", "a", 0, nullptr); break;          /* outside an entity */
     case 28: mmd_sankey_flow(w, "a", "b", -1); break;
     case 29: mmd_seq_note(w, MMD_LEFT_OF, "a", "b", "x"); break; /* only "over" spans two */
+    case 30: mmd_w_config(w, "theme", "x}%%y"); break; /* would end the directive early */
+    case 31: mmd_w_text(w, "\x7f", 0); break;
+    case 32: mmd_w_str(w, "\xc2\x80", 0); break; /* U+0080 */
+    case 33: mmd_w_csv(w, "a\x7f" "b"); break;
+    case 34: mmd_sankey_flow(w, "a\x7f" "b", "c", 1); break;
+    case 35: mmd_er_entity(w, "E", nullptr); mmd_er_attr(w, "\xff", "a", 0, nullptr); break;
+    case 36: mmd_state_group(w, "G", nullptr); mmd_er_attr(w, "string", "a", 0, nullptr); break; /* not an entity */
+    case 37: mmd_pie_begin(w, "", false); break;
+    case 38: mmd_xy_begin(w, "", false); break;
     }
 }
 /* the host's LC_NUMERIC must leak into neither the text nor the messages */
-static int comma_locale(void) {
+static void comma_pass(char out[static 512]) {
     static const double V[] = {1.5, 1e-7, -2.5e-30, 1.25e30, 0x1p60};
+    mmd_writer *w = mmd_writer_new();
+    for (size_t i = 0; i < sizeof V / sizeof *V; i++) mmd_w_num(w, V[i]), mmd_w_raw(w, " ");
+    const char *s;
+    size_t n;
+    mmd_error e;
+    if (mmd_writer_text(w, &s, &n, nullptr)) s = "";
+    int k = snprintf(out, 512, "%s| ", s);
+    mmd_writer_reset(w);
+    mmd_pie_slice(w, "a", -1.5);
+    (void)mmd_writer_text(w, &s, &n, &e);
+    snprintf(out + k, 512 - (size_t)k, "%s", e.message);
+    mmd_writer_free(w);
+}
+static int comma_locale(void) {
     char out[2][512] = {};
-    for (int pass = 0; pass < 2; pass++) {
-        if (pass && !setlocale(LC_NUMERIC, "de_DE.UTF-8") && !setlocale(LC_NUMERIC, "fr_FR.UTF-8")) return 0;
-        mmd_writer *w = mmd_writer_new();
-        for (size_t i = 0; i < sizeof V / sizeof *V; i++) mmd_w_num(w, V[i]), mmd_w_raw(w, " ");
-        const char *s;
-        size_t n;
-        mmd_error e;
-        if (mmd_writer_text(w, &s, &n, nullptr)) s = "";
-        int k = snprintf(out[pass], sizeof out[pass], "%s| ", s);
-        mmd_writer_reset(w);
-        mmd_pie_slice(w, "a", -1.5);
-        (void)mmd_writer_text(w, &s, &n, &e);
-        snprintf(out[pass] + k, sizeof out[pass] - (size_t)k, "%s", e.message);
-        mmd_writer_free(w);
-    }
+    comma_pass(out[0]);
+    const char *loc = qa_comma_locale();
+    if (!loc) return 0; /* no comma locale here: nothing to leak */
+    setlocale(LC_NUMERIC, loc);
+    comma_pass(out[1]);
     setlocale(LC_NUMERIC, "C");
     if (!strstr(out[0], "0.0000001 ") || !strstr(out[0], "-1.5") || strcmp(out[0], out[1]))
         return printf("FAIL comma locale:\n  %s\n  %s\n", out[0], out[1]), 1;
@@ -637,7 +651,7 @@ static int errors(void) {
     mmd_writer *w = mmd_writer_new();
     for (int k = 0; k < NBAD; k++) {
         mmd_writer_reset(w);
-        mmd_w_raw(w, "pie\n  ");
+        mmd_w_raw(w, k == 30 ? "%%{init:{}}\n  " : "pie\n  "); /* config: still in the preamble */
         bad_call(w, k);
         mmd_w_raw(w, "more");
         const char *s;

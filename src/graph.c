@@ -3,22 +3,6 @@
  * One place grows every parse-time SoA array, so a new field can't be missed. */
 #include "graph.h"
 
-/* 8 bytes a step; as well spread as FNV-1a and faster on ids longer than a few bytes */
-static inline uint64_t hash_str(Str s) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ s.n;
-    size_t i = 0;
-    for (; i + 8 <= s.n; i += 8) {
-        uint64_t w;
-        memcpy(&w, s.p + i, 8);
-        h = (h ^ w) * 0xff51afd7ed558ccdull;
-        h ^= h >> 32;
-    }
-    uint64_t t = 0;
-    for (size_t k = 0; i < s.n; i++, k++) t |= (uint64_t)(unsigned char)s.p[i] << (k * 8);
-    h = (h ^ t) * 0xc4ceb9fe1a85ec53ull;
-    return h ^ (h >> 29);
-}
-
 #define GROW(A, arr, oldc, newc)                                                                  \
     do {                                                                                          \
         typeof(arr) na_ = arena_alloc_array((A), (newc), sizeof *(arr), alignof(typeof(*(arr)))); \
@@ -68,29 +52,7 @@ bool graph_sg_room(Graph g[static 1]) {
     return g->ns < g->scap || (g->ns < 1u << 20 && sg_cap(g, g->scap ? g->scap * 2 : 16));
 }
 
-[[nodiscard]] static bool rehash(Graph g[static 1]) {
-    size_t nc = g->hcap ? g->hcap * 2 : 128;
-    uint32_t *t = ANEW(g->arena, uint32_t, nc);
-    if (!t) return false;
-    memset(t, 0, nc * sizeof *t);
-    for (size_t v = 0; v < g->nn; v++) {
-        size_t h = hash_str(g->nid[v]) & (nc - 1);
-        while (t[h]) h = (h + 1) & (nc - 1);
-        t[h] = (uint32_t)v + 1;
-    }
-    g->htab = t;
-    g->hcap = nc;
-    return true;
-}
-
-int32_t graph_find(const Graph g[static 1], Str id) {
-    if (!g->hcap) return NONE;
-    for (size_t h = hash_str(id) & (g->hcap - 1);; h = (h + 1) & (g->hcap - 1)) {
-        uint32_t e = g->htab[h];
-        if (!e) return NONE;
-        if (str_eq(g->nid[e - 1], id)) return (int32_t)e - 1;
-    }
-}
+int32_t graph_find(const Graph g[static 1], Str id) { return stridx_find(&g->nidx, g->nid, id); }
 
 int32_t graph_intern(Graph g[static 1], Str id, bool *fresh) {
     if (fresh) *fresh = false;
@@ -98,7 +60,6 @@ int32_t graph_intern(Graph g[static 1], Str id, bool *fresh) {
     if (f != NONE) return f;
     if (g->nn >= INT32_MAX / 2) return NONE;
     if (g->nn == g->ncap && !node_cap(g, g->ncap ? g->ncap * 2 : 64)) return NONE;
-    if ((g->nn + 1) * 2 > g->hcap && !rehash(g)) return NONE;
     size_t v = g->nn++;
     g->nid[v] = g->nlabel[v] = id;
     g->nclass[v] = g->nstyle[v] = (Str){};
@@ -106,9 +67,7 @@ int32_t graph_intern(Graph g[static 1], Str id, bool *fresh) {
     g->nparent[v] = NONE;
     g->nflags[v] = 0;
     g->nw[v] = g->nh[v] = 0;
-    size_t h = hash_str(id) & (g->hcap - 1);
-    while (g->htab[h]) h = (h + 1) & (g->hcap - 1);
-    g->htab[h] = (uint32_t)v + 1;
+    if (!stridx_add(g->arena, &g->nidx, g->nid, v)) return NONE;
     if (fresh) *fresh = true;
     return (int32_t)v;
 }
@@ -121,11 +80,13 @@ bool graph_dir(Str w, Dir d[static 1]) {
     return false;
 }
 
-int32_t graph_find_sg(const Graph g[static 1], Str id) {
-    for (size_t i = 0; i < g->ns; i++)
-        if (str_eq(g->sid[i], id)) return (int32_t)i;
-    return NONE;
+bool graph_sg_add(Graph g[static 1], size_t s) {
+    return s == g->sidx.n && stridx_add(g->arena, &g->sidx, g->sid, s);
 }
+
+bool graph_sg_reindex(Graph g[static 1]) { return stridx_rebuild(g->arena, &g->sidx, g->ns, g->sid); }
+
+int32_t graph_find_sg(const Graph g[static 1], Str id) { return stridx_find(&g->sidx, g->sid, id); }
 
 bool graph_add_css(Arena a[static 1], Str dst[static 1], Str add) {
     add = str_trim(add);
@@ -142,6 +103,7 @@ bool graph_add_css(Arena a[static 1], Str dst[static 1], Str add) {
 }
 
 bool graph_add_class(Arena a[static 1], Str dst[static 1], Str add) {
+    if (!add.n) return true;
     if (!dst->n) { *dst = add; return true; }
     char *o = arena_alloc(a, dst->n + add.n + 2, 1);
     if (!o) return false;

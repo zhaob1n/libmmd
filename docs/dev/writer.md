@@ -32,7 +32,7 @@ mermaid.js is the reference: where libmmd and mermaid disagree on what a text me
 - **Blocks and depth live in the writer.** Helpers that open a block (sequence `loop`/`alt`/`par`/...,
   `mmd_state_group`, `mmd_er_entity`) push it; `mmd_end()` writes `end` or `}`; `else`/`and`/`option`
   must be inside their `alt`/`par`/`critical`; text and render refuse a block left open. Mindmap
-  and treeView nodes take a depth that may grow by one per node.
+  and treeView nodes take a depth that may grow by one per node, at most 64.
 - **Keyword collisions: entity, not error.** mermaid's jison lexers take the first rule that
   matches, without a word boundary, so a sequence participant `endpoint` lexes as `end`, a gantt
   task `section 2` or `2026-05-01 launch` as a section or a date. The helpers write such a value's
@@ -54,13 +54,14 @@ mermaid.js is the reference: where libmmd and mermaid disagree on what a text me
 | always `#NN;` | `" : [ ] { } \| < # % \ * = `` ` `` | `" : [ ] { } \| < # % \ * ; , ~` | never (refused instead) |
 | `_` | at a word edge | same | |
 | `-` | | before `-` `>` `.` | |
+| `.` | | before `.` | |
 | `/` | | before `/` | |
 | `\n` | `<br>` with `MMD_W_BR`, else refused | same | refused |
 | control bytes, bad UTF-8 | refused | refused | refused, and tab |
 
 CSV: mermaid's sankey grammar reads printable ASCII and runs no entity decoding past its lexer, so
 non-ASCII, tab, `<` `>` (shown as `&lt;` or dropped), `#name;` and `%%{` (a directive) are refused.
-Fields are quoted (`""` for `"`) when they hold `,` `"`, edge blanks or a leading `%`.
+Fields are quoted (`""` for `"`) when empty or they hold `,` `"`, edge blanks or a leading `%`.
 
 `MMD_W_LINESTART` (`mmd_w_text` that starts a statement): when the text's first word is a keyword of
 the diagram the writer holds (its header line: timeline, journey, ishikawa, wardley, gantt, sequence,

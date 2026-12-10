@@ -43,7 +43,6 @@ DIAG_FN(pie_render) {
         Str w = dg_word(&rest);
         if (str_eq(w, S("title"))) { title = str_trim(rest); continue; }
         if (str_eq(w, S("showData"))) { show = true; continue; }
-        if (str_starts(w, S("accTitle")) || str_starts(w, S("accDescr"))) continue;
         Str label, tail;
         const char *q;
         if (line.p[0] == '"') {
@@ -153,6 +152,7 @@ DIAG_FN(pie_render) {
     }
     if (title.n) bb.y0 = fmin(bb.y0, ty - 26);
     bb.y0 = fmin(bb.y0, CY - (double)(sl.n * 22) / 2.0 - 4), bb.y1 = fmax(bb.y1, CY + (double)(sl.n * 22) / 2.0 + 4); /* tall legends */
+    if (title.n) { BBox tb = dg_tbox(title, 25, 37.5, CX, ty, true, "middle", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
     if (!buf_reserve(out, 2048 + sl.n * 600)) return MMD_ERR_NOMEM;
     DG_HEAD(out, bb, 8, "pie", CSS);
     if (title.n) dg_text(out, title, 25, CX, ty, "middle", "ttl");

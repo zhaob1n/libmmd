@@ -6,6 +6,7 @@
 
 #include "dgraph.h"
 #include "dcfg.h"
+#include "sort.h"
 #include "diagrams.h"
 #include "text.h"
 
@@ -58,6 +59,18 @@ typedef struct Attr { Str id, tag, msg, parent; uint8_t type; double order; bool
     }
     return true;
 }
+/* a branch name: a quoted string runs to its closing quote (spaces included),
+ * as mermaid's grammar takes it; otherwise a plain word */
+static Str gg_word(Str s[static 1]) {
+    *s = str_trim(*s);
+    if (!s->n) return (Str){};
+    if (s->p[0] != '"') return dg_word(s);
+    const char *q = memchr(s->p + 1, '"', s->n - 1);
+    if (!q) { *s = (Str){}; return (Str){}; }
+    Str r = {.p = s->p + 1, .n = (size_t)(q - s->p - 1)};
+    s->n -= (size_t)(q + 1 - s->p), s->p = q + 1;
+    return r;
+}
 
 /* mermaid gives unordered branches order parseFloat(`0.${index}`) (so they precede order >= 1) */
 static double mm_order(size_t i) {
@@ -94,8 +107,7 @@ DIAG_FN(gitgraph_render) {
         if (str_eq(w, S("commit")) || str_eq(w, S("merge")) || str_eq(w, S("cherry-pick"))) {
             Commit c = {.lane = cur, .p1 = br.v[cur].has_head ? br.v[cur].head : UINT32_MAX, .p2 = UINT32_MAX};
             if (w.p[0] == 'm') {
-                Str bn = dg_word(&rest);
-                if (bn.n >= 2 && bn.p[0] == '"') bn = (Str){.p = bn.p + 1, .n = bn.n - 2};
+                Str bn = gg_word(&rest);
                 size_t b = 0;
                 while (b < br.n && !str_eq(br.v[b].name, bn)) b++;
                 if (b == br.n) return diag_fail(err_off, msg, (size_t)(bn.p - src), "merge of unknown branch");
@@ -141,8 +153,7 @@ DIAG_FN(gitgraph_render) {
             continue;
         }
         if (str_eq(w, S("branch"))) {
-            Str bn = dg_word(&rest);
-            if (bn.n >= 2 && bn.p[0] == '"') bn = (Str){.p = bn.p + 1, .n = bn.n - 2};
+            Str bn = gg_word(&rest);
             if (!bn.n) return diag_fail(err_off, msg, lo, "branch needs a name");
             for (size_t b = 0; b < br.n; b++)
                 if (str_eq(br.v[b].name, bn)) return diag_fail(err_off, msg, (size_t)(bn.p - src), "branch already exists");
@@ -154,8 +165,7 @@ DIAG_FN(gitgraph_render) {
             continue;
         }
         if (str_eq(w, S("checkout")) || str_eq(w, S("switch"))) {
-            Str bn = dg_word(&rest);
-            if (bn.n >= 2 && bn.p[0] == '"') bn = (Str){.p = bn.p + 1, .n = bn.n - 2};
+            Str bn = gg_word(&rest);
             size_t b = 0;
             while (b < br.n && !str_eq(br.v[b].name, bn)) b++;
             if (b == br.n) return diag_fail(err_off, msg, (size_t)(bn.p - src), "checkout of unknown branch");
@@ -166,14 +176,11 @@ DIAG_FN(gitgraph_render) {
     }
     /* lane order: by `order`, then declaration */
     uint32_t *lane = ANEW(a, uint32_t, br.n);
-    uint32_t *ord = ANEW(a, uint32_t, br.n);
+    KeyIdx *ord = ANEW(a, KeyIdx, br.n);
     if (!lane || !ord) return MMD_ERR_NOMEM;
-    for (size_t i = 0; i < br.n; i++) {
-        size_t k = i;
-        while (k > 0 && br.v[ord[k - 1]].order > br.v[i].order) { ord[k] = ord[k - 1]; k--; }
-        ord[k] = (uint32_t)i;
-    }
-    for (size_t i = 0; i < br.n; i++) lane[ord[i]] = (uint32_t)i;
+    for (size_t i = 0; i < br.n; i++) ord[i] = (KeyIdx){br.v[i].order, (uint32_t)i};
+    if (!sort_stable(ord, br.n, sizeof *ord, key_idx_cmp)) return MMD_ERR_NOMEM;
+    for (size_t i = 0; i < br.n; i++) lane[ord[i].idx] = (uint32_t)i;
     constexpr double STEP = 50;
     const bool rot = dcfg_bool("gitGraph.rotateCommitLabel", true);
     const double LANE = rot ? 90 : 50; /* mermaid setBranchPosition: 50 + 40 when rotateCommitLabel */
@@ -258,6 +265,14 @@ DIAG_FN(gitgraph_render) {
             }
         }
     BBox bb = dir == 0 ? (BBox){left - 4, top - 4, plen - 6, bot + 4} : (BBox){0, title.n ? -40 : 0, qlen, plen};
+    for (size_t i = 0; i < cm.n; i++) { /* tag plates can stick out of the nominal box (e.g. left in TB) */
+        if (!cm.v[i].tag.n) continue;
+        double gw = text_width(cm.v[i].tag, 10) + 12;
+        double p = p0 + col[i] * STEP, q = q0 + lq[lane[cm.v[i].lane]];
+        double gx = dir == 0 ? PX(p, q) - gw / 2 : PX(p, q) - R - 8 - gw;
+        double gy = dir == 0 ? PY(p, q) - R - 28 : PY(p, q) - 9;
+        bb_add(&bb, gx, gy, gx + gw, gy + 18);
+    }
     if (!buf_reserve(out, 4096 + cm.n * 900)) return MMD_ERR_NOMEM;
     DG_HEAD(out, bb, 4, "gitGraph", CSS);
     if (title.n) dg_text(out, title, 18, dir == 0 ? plen / 2 : qlen / 2, dir == 0 ? q0 - 31.3 : -20, "middle", "ttl");

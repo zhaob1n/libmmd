@@ -12,16 +12,14 @@
 typedef enum : uint8_t { CD_ONE, CD_ZERO_ONE, CD_ONE_MANY, CD_ZERO_MANY } Card;
 typedef struct Attr { int32_t ent; Str type, name, keys, comment; } Attr;
 typedef struct ERel { Card ca, cb; bool dashed; } ERel;
-typedef struct EInfo { uint32_t a0, an; double cw[4]; } EInfo;
+typedef struct EInfo { uint32_t a0, an; double cw[4], hh; } EInfo;
 
-typedef struct CDef { Str name, css; } CDef;
 typedef struct EP {
     Arena *A;
     Graph g;
     VEC(EInfo) ei;
     VEC(Attr) at;
     VEC(ERel) rel;
-    VEC(CDef) cdefs;
     size_t *err_off;
     char *msg;
     int32_t sg[16]; /* open `subgraph` stack */
@@ -29,20 +27,8 @@ typedef struct EP {
 } EP;
 
 [[nodiscard]] static int32_t ent(EP p[static 1], Str ref) {
-    ref = str_trim(ref);
-    Str label = {}, cls = {};
-    for (size_t k = 0; k + 3 < ref.n; k++) /* ENTITY:::cls (also ENTITY[label]:::cls) */
-        if (ref.p[k] == ':' && ref.p[k + 1] == ':' && ref.p[k + 2] == ':') {
-            cls = str_trim((Str){.p = ref.p + k + 3, .n = ref.n - k - 3});
-            ref = str_trim((Str){.p = ref.p, .n = k});
-            break;
-        }
-    const char *b = ref.n ? memchr(ref.p, '[', ref.n) : nullptr;
-    if (b && ref.p[ref.n - 1] == ']') {
-        label = str_trim((Str){.p = b + 1, .n = ref.n - (size_t)(b + 1 - ref.p) - 1});
-        if (label.n >= 2 && label.p[0] == '"' && label.p[label.n - 1] == '"') label.p++, label.n -= 2;
-        ref = str_trim((Str){.p = ref.p, .n = (size_t)(b - ref.p)});
-    }
+    Str label, cls;
+    dg_ref_split(ref, &ref, &label, &cls);
     bool quoted = ref.n >= 2 && ref.p[0] == '"' && ref.p[ref.n - 1] == '"';
     if (quoted) ref.p++, ref.n -= 2;
     if (!ref.n) return NONE - 1;
@@ -62,7 +48,7 @@ typedef struct EP {
     if (fresh && !VEC_PUSH(p->A, &p->ei, (EInfo){})) return NONE;
     if (fresh) p->g.nparent[v] = p->sgn ? p->sg[p->sgn - 1] : NONE;
     if (label.n) p->g.nlabel[v] = label;
-    if (cls.n) p->g.nclass[v] = cls;
+    if (cls.n && !graph_add_class(p->A, &p->g.nclass[v], cls)) return NONE;
     return v;
 }
 
@@ -187,28 +173,24 @@ static mmd_status parse(EP p[static 1], LineIt it[static 1]) {
             } else g->dir = dd;
             continue;
         }
-        if (str_starts(w, S("accTitle")) || str_starts(w, S("accDescr"))) continue;
         if (str_eq(w, S("classDef"))) {
             Str name = dg_word(&rest);
             if (!name.n) return diag_fail(p->err_off, p->msg, off, "classDef needs a name");
-            while (name.n) { /* classDef a,b css */
-                const char *c = memchr(name.p, ',', name.n);
-                Str one = {.p = name.p, .n = c ? (size_t)(c - name.p) : name.n};
-                if (!VEC_PUSH(p->A, &p->cdefs, ((CDef){.name = one, .css = str_trim(rest)}))) return MMD_ERR_NOMEM;
-                name = c ? (Str){.p = c + 1, .n = name.n - one.n - 1} : (Str){};
+            Str lst = name, one;
+            while (str_next_item(&lst, ',', &one)) { /* classDef a,b css */
+                if (!VEC_PUSH(p->A, &p->g.classdefs, ((ClassDef){.name = one, .css = str_trim(rest)}))) return MMD_ERR_NOMEM;
             }
             continue;
         }
         if (str_eq(w, S("class")) || str_eq(w, S("style"))) {
             bool sty = w.p[1] == 't';
             Str ids = dg_word(&rest), val = str_trim(rest);
-            while (ids.n) {
-                const char *c = memchr(ids.p, ',', ids.n);
-                Str id = {.p = ids.p, .n = c ? (size_t)(c - ids.p) : ids.n};
+            Str lst = ids, id;
+            while (str_next_item(&lst, ',', &id)) {
                 int32_t v = ent(p, id);
                 if (v == NONE) return MMD_ERR_NOMEM;
-                if (v >= 0) { if (sty) g->nstyle[v] = val; else g->nclass[v] = val; }
-                ids = c ? (Str){.p = c + 1, .n = ids.n - id.n - 1} : (Str){};
+                if (v >= 0 && !(sty ? graph_add_css(p->A, &g->nstyle[v], val) : graph_add_class(p->A, &g->nclass[v], val)))
+                    return MMD_ERR_NOMEM;
             }
             continue;
         }
@@ -230,10 +212,19 @@ static mmd_status parse(EP p[static 1], LineIt it[static 1]) {
             const char *ob = memchr(ref.p, '{', ref.n);
             if (ob) { ref.n = (size_t)(ob - ref.p); close_inline = true; }
         }
-        for (size_t k = 0; k < ref.n; k++)
-            if (ref.p[k] == ':' && k + 2 < ref.n && ref.p[k + 1] == ':' && ref.p[k + 2] == ':') k += 2;
-            else if (ref.p[k] == ':' || ref.p[k] == '{' || ref.p[k] == '}' || ref.p[k] == '|')
+        bool inq = false;
+        unsigned depth = 0;
+        for (size_t k = 0; k < ref.n; k++) {
+            char ch = ref.p[k];
+            if (inq) { if (ch == '"') inq = false; continue; }
+            if (ch == '"') { inq = true; continue; }
+            if (ch == '[') { depth++; continue; }
+            if (ch == ']') { if (depth) depth--; continue; }
+            if (depth) continue;
+            if (ch == ':' && k + 2 < ref.n && ref.p[k + 1] == ':' && ref.p[k + 2] == ':') { k += 2; continue; }
+            if (ch == ':' || ch == '{' || ch == '}' || ch == '|')
                 return diag_fail(p->err_off, p->msg, off + k, "unrecognised statement in ER diagram");
+        }
         int32_t v = ent(p, ref);
         if (v == NONE) return MMD_ERR_NOMEM;
         if (v < 0) return diag_fail(p->err_off, p->msg, off, "expected entity name");
@@ -244,18 +235,29 @@ static mmd_status parse(EP p[static 1], LineIt it[static 1]) {
 }
 
 /* re-open the just-written <rect .../> and add classDef / style css (later wins, as in mermaid) */
-static void ent_style(Buf b[static 1], const EP p[static 1], Str cls, Str sty) {
-    Str css[2] = {{}, sty};
-    for (size_t i = 0; cls.n && i < p->cdefs.n; i++)
-        if (str_eq(p->cdefs.v[i].name, cls)) css[0] = p->cdefs.v[i].css;
-    if (!css[0].n && !css[1].n) return;
-    b->n -= 2; /* "/>" */
+static void ent_style(Buf b[static 1], const Graph g[static 1], Str cls, Str sty) {
+    size_t mark = b->n - 2; /* position of the just-written "/>" */
+    b->n = mark;
     buf_lit(b, " style=\"");
-    for (int j = 0; j < 2; j++) {
-        dg_css_put(b, css[j]);
-        if (css[j].n) buf_ch(b, ';');
+    size_t body = b->n;
+    for (size_t i = 0; i < cls.n;) {
+        while (i < cls.n && (cls.p[i] == ' ' || cls.p[i] == ',')) i++;
+        size_t s = i;
+        while (i < cls.n && cls.p[i] != ' ' && cls.p[i] != ',') i++;
+        Str tok = {.p = cls.p + s, .n = i - s};
+        if (!tok.n) continue;
+        bool dup = false;
+        for (size_t j = 0; j < s && !dup;) {
+            while (j < s && (cls.p[j] == ' ' || cls.p[j] == ',')) j++;
+            size_t t0 = j;
+            while (j < s && cls.p[j] != ' ' && cls.p[j] != ',') j++;
+            dup = j - t0 == tok.n && !memcmp(cls.p + t0, tok.p, tok.n);
+        }
+        if (!dup) dg_class_css(b, g, tok, false);
     }
-    buf_lit(b, "\"/>");
+    dg_css_out(b, sty, false);
+    if (b->n == body) { b->n = mark; buf_lit(b, "/>"); }
+    else buf_lit(b, "\"/>");
 }
 
 constexpr char CSS[] =
@@ -312,17 +314,18 @@ DIAG_FN(er_render) {
     /* mermaid 11.17 erBox (htmlLabels unset => PADDING = diagramPadding*1.25, TEXT_PADDING = entityPadding*1.25);
      * every text box is one 16px line (24 tall). Entities without attributes are plain rects padded 20 x 30. */
     double afs = fs, lh = fs * 1.5, epad = dcfg_num("er.diagramPadding", 20), tpad = dcfg_num("er.entityPadding", 15);
-    double PADX = epad * 1.25, rh = lh + tpad * 1.25, hh = rh;
+    double PADX = epad * 1.25, rh = lh + tpad * 1.25;
     double minw = dcfg_num("er.minEntityWidth", 100);
     for (size_t v = 0; v < N; v++) {
         EInfo *e = &p.ei.v[v];
         double nmw;
         unsigned nl_;
         rich_measure(g->nlabel[v], fs, &nmw, &nl_);
+        e->hh = (nl_ ? nl_ : 1) * rh;
         if (!e->an) {
             double w = nmw + 2 * epad;
             e->cw[0] = w < minw ? minw : w;
-            dg_size(g, (int32_t)v, e->cw[0], lh + 3 * epad);
+            dg_size(g, (int32_t)v, e->cw[0], (nl_ ? nl_ : 1) * lh + 3 * epad);
             continue;
         }
         double maxt = nmw;
@@ -348,7 +351,7 @@ DIAG_FN(er_render) {
             e->cw[last] += maxt + 2 * PADX - tw;
             tw = maxt + 2 * PADX;
         }
-        dg_size(g, (int32_t)v, tw, hh + e->an * rh);
+        dg_size(g, (int32_t)v, tw, e->hh + e->an * rh);
     }
     g->iso_toggle = true;
     g->node_sep = dcfg_spacing("er", false, 140), g->rank_sep = dcfg_spacing("er", true, 80); /* mermaid erRenderer */
@@ -390,10 +393,10 @@ DIAG_FN(er_render) {
         const EInfo *e = &p.ei.v[v];
         double w = g->nw[v], h = g->nh[v], x0 = g->nx[v] - w / 2, y0 = g->ny[v] - h / 2;
         dg_rect(out, x0, y0, w, h, 0, "ent");
-        ent_style(out, &p, g->nclass[v], g->nstyle[v]);
+        ent_style(out, g, g->nclass[v], g->nstyle[v]);
         if (!e->an) { dg_text(out, g->nlabel[v], fs, g->nx[v], g->ny[v], "middle", "name"); continue; }
-        dg_text(out, g->nlabel[v], fs, g->nx[v], y0 + hh / 2, "middle", "name");
-        double y = y0 + hh;
+        dg_text(out, g->nlabel[v], fs, g->nx[v], y0 + e->hh / 2, "middle", "name");
+        double y = y0 + e->hh;
         for (uint32_t i = 0; i < e->an; i++) {
             const Attr *t = &as[e->a0 + i];
             Str cols[4] = {t->type, t->name, t->keys, t->comment};

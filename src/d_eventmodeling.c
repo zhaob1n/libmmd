@@ -12,8 +12,8 @@
 #include "dcfg.h"
 #include "diagrams.h"
 #include "text.h"
+#include "sort.h"
 
-constexpr int EM_MAXREF = 16;
 constexpr double LANE_MIN = 70;
 constexpr double LANE_PAD = 15;
 constexpr double LANE_GAP = 10;
@@ -27,8 +27,7 @@ constexpr double NAME_FS = 16;
 typedef struct Lane { int idx; Str label, ns; double r, y, h, maxh; } Lane;
 typedef struct Frame {
     Str name, type, ent, inl, dref;
-    Str refs[EM_MAXREF];
-    unsigned nref;
+    VEC(Str) refs; /* explicit ->> sources, however many */
     bool reset;
     int lane; /* index into lanes */
     int kind;  /* 0 ui 1 processor 2 readmodel 3 command 4 event */
@@ -58,21 +57,13 @@ static void put_col(Buf b[static 1], Str v, const char def[static 1]) {
     if (dg_css_ok(v)) buf_xml(b, v); else buf_cstr(b, def);
 }
 
-/* does segment (x0,y0)-(x1,y1) pass through a box other than frames a and b? (Liang-Barsky clip) */
+/* does segment (x0,y0)-(x1,y1) pass through a box other than frames a and b? */
 static bool em_blocked(size_t n, const Frame *F, const Lane *L, int a, int b, double x0, double y0, double x1, double y1) {
     for (size_t k = 0; k < n; k++) {
         if ((int)k == a || (int)k == b) continue;
         double bx0 = F[k].x - 2, bx1 = F[k].x + F[k].w + 2, by0 = L[F[k].lane].y + LANE_PAD - 2, by1 = by0 + F[k].h + 4;
-        double t0 = 0, t1 = 1, d[2] = {x1 - x0, y1 - y0}, o[2] = {x0, y0}, lo[2] = {bx0, by0}, hi[2] = {bx1, by1};
-        bool hit = true;
-        for (unsigned ax = 0; ax < 2 && hit; ax++) {
-            if (fabs(d[ax]) < 1e-12) { hit = o[ax] > lo[ax] && o[ax] < hi[ax]; continue; }
-            double u = (lo[ax] - o[ax]) / d[ax], v = (hi[ax] - o[ax]) / d[ax];
-            if (u > v) { double w = u; u = v; v = w; }
-            t0 = fmax(t0, u), t1 = fmin(t1, v);
-            hit = t0 < t1;
-        }
-        if (hit) return true;
+        double t[2];
+        if (seg_box_clip(x0, y0, x1, y1, bx0, by0, bx1, by1, t) && t[0] < t[1]) return true;
     }
     return false;
 }
@@ -140,7 +131,7 @@ DIAG_FN(eventmodeling_render) {
             r = (Str){.p = r.p + 3, .n = r.n - 3};
             Str id = dg_word(&r);
             if (!id.n) return diag_fail(err_off, msg, lo, "expected frame id after ->>");
-            if (f.nref < EM_MAXREF) f.refs[f.nref++] = id;
+            if (!VEC_PUSH(a, &f.refs, id)) return MMD_ERR_NOMEM;
             r = str_trim(r);
         }
         if (r.n && r.p[0] == '{') {
@@ -246,7 +237,6 @@ DIAG_FN(eventmodeling_render) {
         else x = i ? fr.v[i - 1].x + fr.v[i - 1].w + BOX_PAD - OVERLAP + BOX_PAD : START_X;
         f->x = x, f->w = bw, f->h = bh;
         maxr = fmax(maxr, x + bw + BOX_PAD);
-        for (size_t k = 0; k < ln_.n; k++) maxr = fmax(maxr, ln_.v[k].r);
         L->r = x + bw;
         L->maxh = fmax(L->maxh, bh);
         L->h = fmax(LANE_MIN, L->maxh) + 2 * LANE_PAD;
@@ -254,15 +244,16 @@ DIAG_FN(eventmodeling_render) {
     }
     /* lane y: sorted by idx */
     int *ord = ANEW(a, int, ln_.n);
-    if (!ord) return MMD_ERR_NOMEM;
-    for (size_t k = 0; k < ln_.n; k++) ord[k] = (int)k;
-    for (size_t k = 1; k < ln_.n; k++)
-        for (size_t j = k; j > 0 && ln_.v[ord[j - 1]].idx > ln_.v[ord[j]].idx; j--) {
-            int t = ord[j]; ord[j] = ord[j - 1], ord[j - 1] = t;
-        }
+    KeyIdx *rec = ANEW(a, KeyIdx, ln_.n);
+    if (!ord || !rec) return MMD_ERR_NOMEM;
+    for (size_t k = 0; k < ln_.n; k++) rec[k] = (KeyIdx){(double)ln_.v[k].idx, (uint32_t)k};
+    if (!sort_stable(rec, ln_.n, sizeof *rec, key_idx_cmp)) return MMD_ERR_NOMEM;
+    for (size_t k = 0; k < ln_.n; k++) ord[k] = (int)rec[k].idx;
     for (size_t k = 0; k < ln_.n; k++)
         ln_.v[ord[k]].y = k ? ln_.v[ord[k - 1]].y + ln_.v[ord[k - 1]].h + LANE_GAP : 0;
 
+    int *srcs = ANEW(a, int, fr.n ? fr.n : 1); /* each frame is a source at most once */
+    if (!srcs) return MMD_ERR_NOMEM;
     Buf b = {};
     BBox bb = BB_EMPTY;
     for (size_t k = 0; k < ln_.n; k++) {
@@ -323,12 +314,11 @@ DIAG_FN(eventmodeling_render) {
     Str rs = dcfg_get_str(S("themeVariables.emRelationStroke"));
     for (size_t i = 0; i < fr.n; i++) {
         const Frame *t = &fr.v[i];
-        int srcs[EM_MAXREF];
         unsigned ns = 0;
-        if (t->nref) {
+        if (t->refs.n) {
             for (size_t k = 0; k < fr.n; k++)
-                for (unsigned q = 0; q < t->nref; q++)
-                    if (str_eq(fr.v[k].name, t->refs[q])) { if (ns < EM_MAXREF) srcs[ns++] = (int)k; break; }
+                for (size_t q = 0; q < t->refs.n; q++)
+                    if (str_eq(fr.v[k].name, t->refs.v[q])) { srcs[ns++] = (int)k; break; }
         } else if (i > 0 && !t->reset) {
             for (size_t k = i; k-- > 0;)
                 if (fr.v[k].lane != t->lane) { srcs[ns++] = (int)k; break; }

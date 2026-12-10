@@ -53,19 +53,10 @@ static bool xml_char(uint32_t c) {
 /* the whole source is legal characters in shortest-form UTF-8; the parser then works on bytes */
 static void check_chars(parser P[static 1]) {
     for (P->p = P->src; P->p < P->end;) {
-        unsigned char c = (unsigned char)*P->p;
-        unsigned len = c < 0x80 ? 1 : c >> 5 == 6 ? 2 : c >> 4 == 14 ? 3 : c >> 3 == 30 ? 4 : 0;
-        if (!len || (size_t)(P->end - P->p) < len) fail(P, "invalid UTF-8");
-        uint32_t cp = len == 1 ? c : c & (0x7Fu >> len);
-        for (unsigned i = 1; i < len; i++) {
-            unsigned char t = (unsigned char)P->p[i];
-            if (t >> 6 != 2) fail(P, "invalid UTF-8");
-            cp = cp << 6 | (t & 0x3F);
-        }
-        static const uint32_t least[] = {0, 0, 0x80, 0x800, 0x10000};
-        if (cp < least[len]) fail(P, "overlong UTF-8");
+        uint32_t cp = utf8_decode((size_t)(P->end - P->p), (const uint8_t *)P->p, 0);
+        if (cp == UINT32_MAX) fail(P, "invalid UTF-8");
         if (!xml_char(cp)) fail(P, "character XML does not allow");
-        P->p += len;
+        P->p += utf8_len(cp);
     }
 }
 
@@ -137,14 +128,8 @@ static void reference(parser P[static 1]) {
         cp = cp * base + d;
     }
     if (P->p == digits || !eat(P, ";") || !xml_char(cp)) fail(P, "bad character reference");
-    char u[4];
-    size_t n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-    if (n == 1) u[0] = (char)cp;
-    else {
-        for (size_t i = n - 1; i; i--, cp >>= 6) u[i] = (char)(0x80 | (cp & 0x3F));
-        u[0] = (char)((0xF00 >> n) | cp);
-    }
-    qa_put(&P->tmp, n, u);
+    uint8_t u[4];
+    qa_put(&P->tmp, utf8_encode(cp, u), (const char *)u);
 }
 
 static xml_node *node(parser P[static 1], xml_node *parent, xml_node **last) {
@@ -300,6 +285,7 @@ bool xml_is(const xml_node *e, const char *name) { return e && e->name && strcmp
 
 bool xml_has_class(const xml_node e[static 1], const char *cls) {
     const char *v = e->name ? xml_get(e, "class") : nullptr;
+    if (!*cls) return false;
     size_t n = strlen(cls);
     for (const char *p = v; p && (p = strstr(p, cls)); p += n)
         if ((p == v || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return true;

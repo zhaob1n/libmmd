@@ -281,19 +281,14 @@ static void add(qa_strs s[static 1], const char *x) {
     if (!has(s, x)) qa_push(s, qa_fmt("%s", x));
 }
 
-/* ":LINE:COL:" */
-static bool line_col(const char *s) {
-    for (; (s = strchr(s, ':')); s++) {
-        const char *p = s + 1;
-        for (int k = 0; k < 2; k++) {
-            if (!digit(*p)) goto next;
-            while (digit(*p)) p++;
-            if (*p++ != ':') goto next;
-        }
-        return true;
-    next:;
-    }
-    return false;
+/* the position an err case pins on its first line, "%% error: L:C"; nullptr when it does not */
+static char *pinned(const char *path) {
+    size_t len;
+    char *src = qa_try_read(path, &len), *pin = nullptr;
+    unsigned l = 0, c = 0;
+    if (src && sscanf(src, "%%%% error: %u:%u", &l, &c) == 2) pin = qa_fmt(":%u:%u:", l, c);
+    free(src);
+    return pin;
 }
 
 static bool sanitizer(const char *err) {
@@ -337,7 +332,12 @@ static void render(size_t i, void *ctx) {
     f->len = r.out_len;
     if (r.code < 0 || r.code > 1 || sanitizer(r.err)) f->fail = qa_fmt("crashed (status %d): %.400s", r.code, r.err);
     else if (r.code == 0 && f->expect == FAILS) f->fail = qa_fmt("rendered; an error was expected");
-    else if (r.code == 1 && f->expect == FAILS && !line_col(r.err)) f->fail = qa_fmt("error without line:col: %s", r.err);
+    else if (r.code == 1 && f->expect == FAILS) {
+        char *pin = pinned(f->path);
+        if (!pin) f->fail = qa_fmt("err case without a first-line '%%%% error: L:C' pin: %s", r.err);
+        else if (!strstr(r.err, pin)) f->fail = qa_fmt("error at %s expected, got: %s", pin, r.err);
+        free(pin);
+    }
     else if (r.code == 1 && f->expect == RENDERS) f->fail = qa_fmt("%.*s", (int)strcspn(r.err, "\n"), r.err);
     else if (r.code == 0) inspect(f);
     free(r.err);
@@ -461,6 +461,7 @@ static size_t sums(size_t n, file files[static n]) {
         if (!files[i].is_case) v[nv++] = &files[i];
     qsort(v, nv, sizeof *v, by_path);
     qa_buf now = {};
+    qa_put(&now, 0, "");
     for (size_t i = 0; i < nv; i++) qa_putf(&now, "%016llx %s\n", (unsigned long long)qa_hash(v[i]->len, v[i]->svg), v[i]->path);
     if (update) {
         qa_write("tests/sums", now.n, now.p);
@@ -528,7 +529,10 @@ int main(int argc, char *argv[]) {
     qa_glob(&goldens, "tests/golden/*.svg");
     for (size_t i = 0; i < goldens.n; i++) { /* a golden whose case is gone */
         char *src = qa_fmt("tests/cases/%.*s.mmd", (int)(strlen(goldens.v[i]) - 17), goldens.v[i] + 13);
-        if (access(src, F_OK) != 0) failed += printf("FAIL %s: no %s\n", goldens.v[i], src) > 0;
+        if (access(src, F_OK) != 0) {
+            if (update) { if (unlink(goldens.v[i]) != 0) failed += printf("FAIL %s: cannot unlink stale golden\n", goldens.v[i]) > 0; }
+            else failed += printf("FAIL %s: no %s\n", goldens.v[i], src) > 0;
+        }
         free(src);
     }
     failed += sums(paths.n, files);

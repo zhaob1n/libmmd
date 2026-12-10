@@ -2,6 +2,7 @@
  * unless normalisation requires a rewrite (then copied into the arena). */
 #include <stdio.h>
 
+#include "dgraph.h"
 #include "graph.h"
 #include "rich.h"
 #include "text.h"
@@ -21,16 +22,11 @@ typedef struct P {
 } P;
 constexpr int32_t AF_GLOBAL = -2; /* sg[] entry for `global … end`, nparent of a node mentioned there */
 
-/* character classes, table driven */
-enum { C_ID = 1u, C_SP = 2u, C_LINK = 4u };
-constexpr uint8_t CC[256] = {
-    [' '] = C_SP, ['\t'] = C_SP, ['\r'] = C_SP,
-    ['-'] = C_LINK, ['='] = C_LINK, ['.'] = C_LINK, ['~'] = C_LINK,
-    ['_'] = C_ID,
-    ['0' ... '9'] = C_ID, ['A' ... 'Z'] = C_ID, ['a' ... 'z'] = C_ID,
-    [0x80 ... 0xFF] = C_ID,
-};
-static inline bool cid(char c) { return CC[(unsigned char)c] & C_ID; }
+/* identifier byte: an ASCII word byte or any byte >= 0x80 (as scan_id admits) */
+static inline bool cid(char c) {
+    unsigned char u = (unsigned char)c;
+    return u >= 0x80 || is_word_byte(u);
+}
 
 static inline char pk(const P p[static 1], size_t k) { return p->i + k < p->n ? p->s[p->i + k] : 0; }
 static inline void skip_sp(P p[static 1]) { if (p->i < p->n) p->i = scan_sp(p->n, p->s, p->i); }
@@ -139,14 +135,18 @@ static Shape af_shape(Str n) {
     return SH_ROUND;
 }
 
-/* @{ … } at p->i: its body, p->i past the '}' */
+/* @{ … } at p->i: its body, p->i past the '}' (a '}' inside quotes does not close it) */
 static mmd_status at_body(P p[static 1], Str body[static 1]) {
     p->i += 2;
     size_t st = p->i;
-    const char *e = memchr(p->s + st, '}', p->n - st);
-    if (!e) return fail(p, "unterminated @{ }");
-    *body = (Str){.p = p->s + st, .n = (size_t)(e - (p->s + st))};
-    p->i = (size_t)(e - p->s) + 1;
+    bool quoted = false;
+    while (p->i < p->n && (quoted || p->s[p->i] != '}')) {
+        if (p->s[p->i] == '"') quoted = !quoted;
+        p->i++;
+    }
+    if (p->i >= p->n) return fail(p, "unterminated @{ }");
+    *body = (Str){.p = p->s + st, .n = p->i - st};
+    p->i++;
     return MMD_OK;
 }
 
@@ -156,7 +156,7 @@ static mmd_status parse_at_shape(P p[static 1], Graph g[static 1], int32_t v) {
     mmd_status st = at_body(p, &body);
     if (st) return st;
     while (graph_kv_next(&body, &key, &val)) {
-        if (str_eq(key, S("shape"))) g->nshape[v] = p->af ? af_shape(val) : shape_by_name(val);
+        if (str_eq(key, S("shape"))) { Str sn = dg_unquote(val, false); g->nshape[v] = p->af ? af_shape(sn) : shape_by_name(sn); }
         else if (str_eq(key, S("label"))) {
             bool ok;
             g->nlabel[v] = rich_normalize(g->arena, val, &ok);
@@ -223,7 +223,7 @@ static bool link_start(const P p[static 1]) {
                       size_t ndot[static 1], size_t nt[static 1]) {
     *nd = *ne = *ndot = *nt = 0;
     size_t st = p->i;
-    while (p->i < p->n && (CC[(unsigned char)p->s[p->i]] & C_LINK)) {
+    while (p->i < p->n && (p->s[p->i] == '-' || p->s[p->i] == '=' || p->s[p->i] == '.' || p->s[p->i] == '~')) {
         char c = p->s[p->i++];
         if (c == '-') ++*nd;
         else if (c == '=') ++*ne;
@@ -265,8 +265,7 @@ static mmd_status parse_link(P p[static 1], Link l[static 1]) {
     if (!link_body(p, l, &nd, &ne, &ndot, &nt)) return fail(p, "expected link");
     l->st = ne ? ST_THICK : ndot ? ST_DOTTED : nt ? ST_INVISIBLE : ST_NORMAL;
     size_t blen = p->i - bst;
-    bool open_label = l->a1 == AH_NONE && blen == 2 && l->a0 == AH_NONE ? true
-                     : (l->a1 == AH_NONE && blen == 2);
+    bool open_label = l->a1 == AH_NONE && blen == 2;
     if (open_label && (is_sp(pk(p, 0)) || !link_start(p))) {
         /* "-- text -->" / "== text ==>" / "-. text .->" */
         size_t ls = p->i;
@@ -330,20 +329,19 @@ static int32_t find_edge_id(const Graph g[static 1], Str id) {
 
 /* e1@{ animate: true, animation: slow } */
 static mmd_status parse_edge_props(P p[static 1], int32_t e) {
-    p->i += 2;
-    const char *end = memchr(p->s + p->i, '}', p->n - p->i);
-    if (!end) return fail(p, "unterminated @{ }");
-    Str body = {.p = p->s + p->i, .n = (size_t)(end - (p->s + p->i))};
-    p->i = (size_t)(end - p->s) + 1;
+    Str body, key, val;
+    mmd_status st = at_body(p, &body);
+    if (st) return st;
     Graph *g = p->g;
-    for (size_t i = 0; i + 4 <= body.n; i++) {
-        if (i + 7 <= body.n && !memcmp(body.p + i, "animate", 7)) {
-            size_t j = i + 7;
-            while (j < body.n && (body.p[j] == ':' || is_sp(body.p[j]))) j++;
-            if (j + 4 <= body.n && !memcmp(body.p + j, "true", 4)) g->eflags[e] |= EF_ANIM;
+    while (graph_kv_next(&body, &key, &val)) {
+        val = dg_unquote(val, false);
+        if (str_eq(key, S("animate"))) {
+            if (str_eq(val, S("true"))) g->eflags[e] |= EF_ANIM;
+            else if (str_eq(val, S("false"))) g->eflags[e] &= ~(EF_ANIM | EF_ANIM_SLOW);
+        } else if (str_eq(key, S("animation"))) {
+            if (str_eq(val, S("slow"))) g->eflags[e] |= EF_ANIM | EF_ANIM_SLOW;
+            else if (str_eq(val, S("fast"))) g->eflags[e] = (g->eflags[e] | EF_ANIM) & ~EF_ANIM_SLOW;
         }
-        if (!memcmp(body.p + i, "slow", 4)) g->eflags[e] |= EF_ANIM | EF_ANIM_SLOW;
-        if (!memcmp(body.p + i, "fast", 4)) g->eflags[e] |= EF_ANIM;
     }
     return MMD_OK;
 }
@@ -405,16 +403,6 @@ static Str read_list(P p[static 1]) {
     while (p->i < p->n && !is_sp(p->s[p->i]) && p->s[p->i] != '\n') p->i++;
     return (Str){.p = p->s + st, .n = p->i - st};
 }
-[[nodiscard]] static bool list_next(Str list[static 1], Str item[static 1]) {
-    while (list->n && list->p[0] == ',') list->p++, list->n--;
-    if (!list->n) return false;
-    const char *c = memchr(list->p, ',', list->n);
-    size_t len = c ? (size_t)(c - list->p) : list->n;
-    *item = str_trim((Str){.p = list->p, .n = len});
-    list->p += len;
-    list->n -= len;
-    return true;
-}
 
 static mmd_status parse_subgraph(P p[static 1]) {
     Graph *g = p->g;
@@ -465,6 +453,7 @@ static mmd_status parse_subgraph(P p[static 1]) {
     g->sparent[s] = p->sgd && p->sg[p->sgd - 1] >= 0 ? p->sg[p->sgd - 1] : NONE;
     g->sdir[s] = g->dir;
     g->sflags[s] = 0;
+    if (!graph_sg_add(g, s)) return MMD_ERR_NOMEM;
     p->sgm[p->sgd] = p->ments.n;
     p->sg[p->sgd++] = (int32_t)s;
     return MMD_OK;
@@ -514,7 +503,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
     if (str_eq(w, S("classDef"))) {
         Str names = read_list(p);
         Str css = rest_of_line(p), item;
-        while (list_next(&names, &item)) {
+        while (str_next_item(&names, ',', &item)) {
             ClassDef cd = {.name = item};
             if (!graph_add_css(g->arena, &cd.css, css)) return MMD_ERR_NOMEM;
             if (!VEC_PUSH(g->arena, &g->classdefs, cd)) return MMD_ERR_NOMEM;
@@ -526,7 +515,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
         skip_sp(p);
         Str cls = read_word(p), item;
         if (!cls.n) return fail(p, "expected class name");
-        while (list_next(&ids, &item)) {
+        while (str_next_item(&ids, ',', &item)) {
             int32_t s = graph_find_sg(g, item);
             if (s != NONE) { if (!graph_add_class(g->arena, &g->sclass[s], cls)) return MMD_ERR_NOMEM; continue; }
             int32_t v = graph_intern(g, item, nullptr);
@@ -549,7 +538,7 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
     if (str_eq(w, S("linkStyle"))) {
         Str idx = read_list(p), item;
         Str css = rest_of_line(p);
-        while (list_next(&idx, &item)) {
+        while (str_next_item(&idx, ',', &item)) {
             LinkStyle ls = {.idx = -1};
             if (!str_eq(item, S("default"))) {
                 int64_t v = 0;
@@ -565,15 +554,19 @@ static mmd_status parse_stmt(P p[static 1], Str w) {
         }
         return MMD_OK;
     }
-    if (str_eq(w, S("click")) || str_eq(w, S("accTitle")) || str_eq(w, S("href")) || str_eq(w, S("callback"))) {
+    if (str_eq(w, S("click")) || str_eq(w, S("accTitle"))) {
         (void)rest_of_line(p);
         return MMD_OK;
     }
     if (str_eq(w, S("accDescr"))) {
         skip_sp(p);
         if (pk(p, 0) == '{') {
-            const char *e = memchr(p->s + p->i, '}', p->n - p->i);
-            p->i = e ? (size_t)(e - p->s) + 1 : p->n;
+            bool quoted = false;
+            while (p->i < p->n && (quoted || p->s[p->i] != '}')) {
+                if (p->s[p->i] == '"') quoted = !quoted;
+                p->i++;
+            }
+            if (p->i < p->n) p->i++;
         } else (void)rest_of_line(p);
         return MMD_OK;
     }
@@ -596,7 +589,8 @@ mmd_status flow_parse(Graph g[static 1], size_t n, const char src[static n], siz
     Str kw = read_word(&p);
     if (str_eq(kw, S("swimlane")) && p.n - p.i >= 5 && !memcmp(src + p.i, "-beta", 5)) p.i += 5, kw = S("flowchart");
     if (str_eq(kw, S("agentflow")) && p.n - p.i >= 5 && !memcmp(src + p.i, "-beta", 5)) p.i += 5, kw = S("flowchart"), p.af = true;
-    if (!str_eq(kw, S("graph")) && !str_eq(kw, S("flowchart")) && !str_eq(kw, S("flowchart-elk"))) {
+    if (str_eq(kw, S("flowchart")) && p.n - p.i >= 4 && !memcmp(src + p.i, "-elk", 4)) p.i += 4;
+    if (!str_eq(kw, S("graph")) && !str_eq(kw, S("flowchart"))) {
         st = fail(&p, "expected 'graph' or 'flowchart'");
         goto out;
     }

@@ -106,7 +106,6 @@ DIAG_FN(cynefin_render) {
     while (dg_next_line(&it, &ln, &lo)) {
         Str r = ln, w = dg_word(&r);
         if (str_eq(w, S("title"))) { title = str_trim(r); continue; }
-        if (str_starts(ln, S("acc"))) continue;
         const char *arrow = nullptr;
         for (size_t k = 0; k + 3 <= ln.n; k++) if (!memcmp(ln.p + k, "-->", 3)) { arrow = ln.p + k; break; }
         if (arrow && ln.p[0] != '"') {

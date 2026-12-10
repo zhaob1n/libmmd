@@ -12,11 +12,7 @@ typedef struct Period { Str name; uint32_t sec, e0, ne; } Period;
 constexpr char CSS[] =
     "#mermaid .tl4{font-size:4ex;font-weight:bold;}#mermaid .t16{font-size:16px;}"
     "#mermaid .dl{stroke-width:2px;stroke-dasharray:5 5;}#mermaid .ax4{stroke-width:4px;}";
-/* the default theme's cScale, cScaleInv; its cScaleLabel is white on slots 0 and 3, black elsewhere */
-constexpr char COL[][8] = {"#8686ff", "#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2",
-                                  "#ff8686", "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
-constexpr char INV[][8] = {"#ffffb9", "#ababff", "#d0b9ff", "#dcffb9", "#b9ffb9", "#b9ffdc",
-                                  "#b9ffff", "#b9dcff", "#dcb9ff", "#ffb9dc", "#ffb9b9", "#ffdcb9"};
+/* default theme palettes are DCFG_CSCALE/DCFG_CSCALE_INV in d_cfg.c; cScaleLabel is white on slots 0 and 3, black elsewhere */
 
 typedef VEC(Str) StrVec;
 
@@ -30,8 +26,6 @@ static void push_events(Arena a[static 1], Str s, StrVec ev[static 1], bool oom[
     }
 }
 
-/* mermaid timeline wrap(): words joined until the line exceeds `width` at 16px; <br> forces a break */
-static Str tl_wrap(Arena a[static 1], Str s, double width) { return dg_wrap(a, s, 16, width); }
 /* getVirtualNodeHeight: bbox.height + 16*1.1*0.5 + padding(20); a 16px line box is 17px, extra lines 1.1em */
 static double tl_vh(Str w, double pad) {
     double tw;
@@ -44,10 +38,10 @@ static double tl_vh(Str w, double pad) {
  * colours slot ci's path cScale<ci>, line cScaleInv<ci>, text cScaleLabel<ci> */
 static void tl_node(Buf out[static 1], double x, double y, double w, double h, Str t, size_t ci, double pad) {
     buf_lit(out, "<g transform=\"translate("); buf_num(out, x); buf_lit(out, ","); buf_num(out, y); buf_lit(out, ")\">");
-    buf_lit(out, "<path fill=\""); buf_cstr(out, dcfg_pal("cScale", ci, COL[ci]));
+    buf_lit(out, "<path fill=\""); buf_cstr(out, dcfg_pal("cScale", ci, DCFG_CSCALE[ci]));
     buf_lit(out, "\" d=\"M0 "); buf_num(out, h - 5); buf_lit(out, " v"); buf_num(out, -h + 10);
     buf_lit(out, " q0,-5,5,-5 h"); buf_num(out, w - 10); buf_lit(out, " q5,0,5,5 v"); buf_num(out, h - 5); buf_lit(out, " H0 Z\"/>");
-    buf_lit(out, "<line stroke-width=\"3\" stroke=\""); buf_cstr(out, dcfg_pal("cScaleInv", ci, INV[ci]));
+    buf_lit(out, "<line stroke-width=\"3\" stroke=\""); buf_cstr(out, dcfg_pal("cScaleInv", ci, DCFG_CSCALE_INV[ci]));
     buf_lit(out, "\" x1=\"0\" y1=\""); buf_num(out, h); buf_lit(out, "\" x2=\""); buf_num(out, w);
     buf_lit(out, "\" y2=\""); buf_num(out, h); buf_lit(out, "\"/><g fill=\"");
     buf_cstr(out, dcfg_pal("cScaleLabel", ci, ci == 0 || ci == 3 ? "#fff" : "#000")); buf_lit(out, "\">");
@@ -60,7 +54,7 @@ static void tl_node(Buf out[static 1], double x, double y, double w, double h, S
 }
 /* ` stroke="colour"` for the `.lineWrapper line`s (axis, event lines): the last cScaleLabel genSections writes */
 static void tl_linecol(Buf out[static 1]) {
-    buf_lit(out, " stroke=\""); buf_cstr(out, dcfg_pal("cScaleLabel", countof(COL) - 1, "#000")); buf_ch(out, '"');
+    buf_lit(out, " stroke=\""); buf_cstr(out, dcfg_pal("cScaleLabel", countof(DCFG_CSCALE) - 1, "#000")); buf_ch(out, '"');
 }
 
 DIAG_FN(timeline_render) {
@@ -79,11 +73,9 @@ DIAG_FN(timeline_render) {
         Str rest = line, w = dg_word(&rest);
         rest = str_trim(rest);
         if (str_eq(w, S("title"))) { title = rest; continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("section"))) { if (!VEC_PUSH(a, &secs, rest)) return MMD_ERR_NOMEM; continue; }
         if (line.p[0] == ':') {
             if (!per.n) return diag_fail(err_off, msg, lo, "event without a period");
-            if (per.v[per.n - 1].e0 + per.v[per.n - 1].ne != ev.n) return diag_fail(err_off, msg, lo, "misplaced event");
             push_events(a, (Str){.p = line.p + 1, .n = line.n - 1}, &ev, &oom);
             if (oom) return MMD_ERR_NOMEM;
             per.v[per.n - 1].ne = (uint32_t)ev.n - per.v[per.n - 1].e0;
@@ -112,15 +104,15 @@ DIAG_FN(timeline_render) {
         double *hp = ANEW(a, double, per.n + 1);
         if (!ws || !wp || !hp) return MMD_ERR_NOMEM;
         double mSH = 0, mTH = 0, mES = 0;
-        for (size_t k = 0; k < secs.n; k++) { ws[k] = tl_wrap(a, secs.v[k], SW); mSH = fmax(mSH, tl_vh(ws[k], P)); }
+        for (size_t k = 0; k < secs.n; k++) { ws[k] = dg_wrap(a, secs.v[k], 16, SW); mSH = fmax(mSH, tl_vh(ws[k], P)); }
         for (size_t i = 0; i < per.n; i++) {
-            wp[i] = tl_wrap(a, per.v[i].name, NW);
+            wp[i] = dg_wrap(a, per.v[i].name, 16, NW);
             hp[i] = tl_vh(wp[i], P);
             mTH = fmax(mTH, hp[i]);
             double l = 0;
             for (uint32_t k = 0; k < per.v[i].ne; k++) {
                 size_t e = per.v[i].e0 + k;
-                wev[e] = tl_wrap(a, ev.v[e], EWv);
+                wev[e] = dg_wrap(a, ev.v[e], 16, EWv);
                 eh[e] = tl_vh(wev[e], P);
                 l += eh[e] + (k ? 10 : 0);
             }
@@ -146,13 +138,13 @@ DIAG_FN(timeline_render) {
             for (size_t k = 0; k < (secs.n ? secs.n : 1); k++) {
                 double ty = my;
                 if (secs.n) {
-                    if (pass) tl_node(out, TX - (NW + 2 * P + 20), my, SW + 2 * P, mSH, ws[k], k % countof(COL), P);
+                    if (pass) tl_node(out, TX - (NW + 2 * P + 20), my, SW + 2 * P, mSH, ws[k], k % countof(DCFG_CSCALE), P);
                     ty = my + mSH + 20;
                 }
                 size_t c = 0;
                 for (size_t i = 0; i < per.n; i++) {
                     if (secs.n && per.v[i].sec != k) continue;
-                    size_t ci = (secs.n ? k : MULTI ? i : 0) % countof(COL);
+                    size_t ci = (secs.n ? k : MULTI ? i : 0) % countof(DCFG_CSCALE);
                     if (pass) tl_node(out, TX - 20 - (NW + 2 * P), ty, NW + 2 * P, fmax(hp[i], mTH), wp[i], ci, P);
                     bot = fmax(bot, ty + fmax(hp[i], mTH));
                     double ey = ty;
@@ -187,20 +179,20 @@ DIAG_FN(timeline_render) {
     if (!wper || !wsec || !ph || !sh || !cnt) return MMD_ERR_NOMEM;
     double maxSH = 0, maxTH = 0, maxELL = 0;
     for (size_t k = 0; k < secs.n; k++) {
-        wsec[k] = tl_wrap(a, secs.v[k], 150);
+        wsec[k] = dg_wrap(a, secs.v[k], 16, 150);
         sh[k] = tl_vh(wsec[k], 20);
         if (sh[k] + 20 > maxSH) maxSH = sh[k] + 20;
         cnt[k] = 0;
     }
     for (size_t i = 0; i < per.n; i++) {
         if (secs.n) cnt[per.v[i].sec]++;
-        wper[i] = tl_wrap(a, per.v[i].name, 150);
+        wper[i] = dg_wrap(a, per.v[i].name, 16, 150);
         ph[i] = tl_vh(wper[i], 20);
         if (ph[i] + 20 > maxTH) maxTH = ph[i] + 20;
         double l = 0;
         for (uint32_t k = 0; k < per.v[i].ne; k++) {
             size_t e = per.v[i].e0 + k;
-            wev[e] = tl_wrap(a, ev.v[e], 150);
+            wev[e] = dg_wrap(a, ev.v[e], 16, 150);
             eh[e] = tl_vh(wev[e], 20);
             l += eh[e] + (k ? 10 : 0);
         }
@@ -238,12 +230,12 @@ DIAG_FN(timeline_render) {
     double x = X0;
     for (size_t k = 0; k < (hs ? secs.n : 1); k++) {
         size_t c = hs ? cnt[k] : per.n;
-        if (hs) tl_node(out, x, 50, 200 * (double)(c ? c : 1) - 10, fmax(sh[k], maxSH), wsec[k], k % countof(COL), 20);
+        if (hs) tl_node(out, x, 50, 200 * (double)(c ? c : 1) - 10, fmax(sh[k], maxSH), wsec[k], k % countof(DCFG_CSCALE), 20);
         size_t idx = 0;
         for (size_t i = 0; i < per.n; i++) {
             if (hs && per.v[i].sec != k) continue;
             double px = x + 200 * (double)idx++;
-            size_t ci = (hs ? k : MULTI ? i : 0) % countof(COL);
+            size_t ci = (hs ? k : MULTI ? i : 0) % countof(DCFG_CSCALE);
             buf_lit(out, "<line class=\"dl\" marker-end=\"url(#tarrow)\""); tl_linecol(out); buf_lit(out, " x1=\""); buf_num(out, px + 95);
             buf_lit(out, "\" y1=\""); buf_num(out, ty + maxTH); buf_lit(out, "\" x2=\""); buf_num(out, px + 95);
             buf_lit(out, "\" y2=\""); buf_num(out, ty + maxTH + 200 + maxELL); buf_lit(out, "\"/>");

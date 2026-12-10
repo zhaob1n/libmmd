@@ -48,15 +48,18 @@ static bool contains(size_t n, const char s[static n], const char w[static 1]) {
 }
 
 /* through a fresh context with allocation fail_at failing, then through the same context with none:
- * the first may fail, the second must give the reference */
-static bool ctx_pair(size_t n, const char src[static n], mmd_status rst, const mmd_buffer ref[static 1]) {
+ * the first may fail, the second must give the reference. *first is how many calls the
+ * context creation plus first render made: only those carry fail_at, the clean second render does not. */
+static bool ctx_pair(size_t n, const char src[static n], mmd_status rst, const mmd_buffer ref[static 1], size_t first[static 1]) {
+    size_t before = calls;
     mmd_context *c = mmd_context_new();
-    if (!c) return true; /* the context itself was the failing allocation */
+    if (!c) { *first = calls - before; return true; } /* the context itself was the failing allocation */
     const char *svg;
     size_t len;
     mmd_error e;
     mmd_status st = mmd_context_render_svg(c, n, src, nullptr, &svg, &len, &e);
     bool ok = st == MMD_ERR_NOMEM || (st == rst && (st || (len == ref->len && !memcmp(svg, ref->data, len))));
+    *first = calls - before;
     size_t keep = fail_at;
     fail_at = 0;
     st = mmd_context_render_svg(c, n, src, nullptr, &svg, &len, &e);
@@ -91,11 +94,11 @@ int main(int argc, char **argv) {
         /* a context keeps the theme it derives from themeVariables: a failure must not spoil it */
         if (contains(n, src, "themeVariables")) {
             calls = fail_at = 0;
-            (void)ctx_pair(n, src, rst, &ref);
-            size_t ctotal = calls;
+            size_t ctotal;
+            (void)ctx_pair(n, src, rst, &ref, &ctotal);
             for (fail_at = 1; fail_at; fail_at = next_fail(fail_at, ctotal)) {
                 calls = 0;
-                if (!ctx_pair(n, src, rst, &ref) && !wrong++)
+                if (!ctx_pair(n, src, rst, &ref, &(size_t){}) && !wrong++)
                     fprintf(stderr, "oom: %s: context render failing allocation %zu of %zu spoilt the next\n", argv[a],
                             fail_at, ctotal);
                 renders++;

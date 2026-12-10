@@ -33,7 +33,11 @@ size_t rich_fa_token(Str s, size_t i, uint32_t cp[static 1]) {
     if (j + 6 > s.n || s.p[j] != 'f' || s.p[j + 1] != 'a') return 0;
     if (i > 0 && fa_name_ch(s.p[i - 1])) return 0;
     j += 2;
-    if (s.p[j] != ':') j++;
+    if (s.p[j] != ':') { /* only fa, fab, fas, far, fal, fak */
+        char c = s.p[j];
+        if (c != 'b' && c != 's' && c != 'r' && c != 'l' && c != 'k') return 0;
+        j++;
+    }
     if (j + 4 > s.n || s.p[j] != ':' || s.p[j + 1] != 'f' || s.p[j + 2] != 'a' || s.p[j + 3] != '-') return 0;
     j += 4;
     size_t ns = j;

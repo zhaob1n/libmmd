@@ -32,21 +32,26 @@ typedef struct Ev {
     Head head;
     int32_t a, b;
     Str kw, text;
+    int64_t seqnum;
+    bool numbered;
 } Ev;
 
 typedef struct SP {
     Arena *A;
-    const char *s;
-    size_t n, i, err;
+    size_t err;
     char *msg;
     VEC(Part) parts;
+    VEC(Str) ids; /* parts.v[k].id again, as the contiguous keys StrIdx indexes */
+    StrIdx pidx;
     VEC(Ev) evs;
     VEC(Box) boxes;
     int32_t cur_box;  /* open box or -1 */
     unsigned open_blk; /* open loop/alt/... blocks */
     bool autonumber, wrap;
     Str title;
+    int64_t seq_next, seq_step;
 } SP;
+
 
 constexpr double ACT_W = 150;
 constexpr double ACT_H = 65;
@@ -58,9 +63,13 @@ static mmd_status sfail(SP p[static 1], size_t off, const char m[static 1]) {
 }
 
 static int32_t part_get(SP p[static 1], Str id, bool oom[static 1]) {
-    for (size_t k = 0; k < p->parts.n; k++)
-        if (str_eq(p->parts.v[k].id, id)) return (int32_t)k;
-    if (!VEC_PUSH(p->A, &p->parts, (Part){.id = id, .label = id, .box = -1})) { *oom = true; return -1; }
+    int32_t k = stridx_find(&p->pidx, p->ids.v, id);
+    if (k >= 0) return k;
+    if (!VEC_PUSH(p->A, &p->parts, (Part){.id = id, .label = id, .box = -1}) ||
+        !VEC_PUSH(p->A, &p->ids, id) || !stridx_add(p->A, &p->pidx, p->ids.v, p->ids.n - 1)) {
+        *oom = true;
+        return -1;
+    }
     return (int32_t)p->parts.n - 1;
 }
 
@@ -72,6 +81,23 @@ static Str word(Str s[static 1]) {
     s->p += k;
     s->n -= k;
     return w;
+}
+static Str unquote(Str s) {
+    s = str_trim(s);
+    return s.n >= 2 && s.p[0] == '"' && s.p[s.n - 1] == '"' ? (Str){.p = s.p + 1, .n = s.n - 2} : s;
+}
+static bool to_long(Str s, int64_t out[static 1]) {
+    s = str_trim(s);
+    bool neg = s.n && s.p[0] == '-';
+    if (neg) s.p++, s.n--;
+    if (!s.n) return false;
+    int64_t v = 0;
+    for (size_t i = 0; i < s.n; i++) {
+        if (s.p[i] < '0' || s.p[i] > '9') return false;
+        v = v > (INT64_MAX - 9) / 10 ? INT64_MAX : v * 10 + (s.p[i] - '0');
+    }
+    *out = neg ? -v : v;
+    return true;
 }
 
 typedef struct ArrowTok { char t[8]; uint8_t n; Head h; bool dotted, bidir; } ArrowTok;
@@ -88,26 +114,11 @@ constexpr ArrowTok ARROWS[] = {
 constexpr double WRAP_MSG = 220;
 constexpr double WRAP_NOTE = 160;
 
-/* Greedy word wrap of a normalised label to maxw px. Returns s itself when nothing to do. */
+/* dg_wrap_lines with this file's ok-out convention ({} alone would also be an empty label) */
 static Str wrap_text(Arena A[static 1], Str s, double maxw, double fs, bool ok[static 1]) {
-    *ok = true;
-    if (text_width(s, fs) <= maxw) return s;
-    char *o = arena_alloc(A, s.n + 1, 1);
-    if (!o) { *ok = false; return (Str){}; }
-    memcpy(o, s.p, s.n);
-    size_t ls = 0, lastsp = SIZE_MAX;
-    for (size_t i = 0; i < s.n; i++) {
-        if (o[i] == '\n') { ls = i + 1; lastsp = SIZE_MAX; continue; }
-        if (o[i] == ' ') {
-            if (lastsp != SIZE_MAX && text_width((Str){.p = o + ls, .n = i - ls}, fs) > maxw) {
-                o[lastsp] = '\n';
-                ls = lastsp + 1;
-            }
-            lastsp = i;
-        }
-    }
-    if (lastsp != SIZE_MAX && lastsp >= ls && text_width((Str){.p = o + ls, .n = s.n - ls}, fs) > maxw) o[lastsp] = '\n';
-    return (Str){.p = o, .n = s.n};
+    Str w = dg_wrap_lines(A, s, fs, maxw, text_width);
+    *ok = w.p || !s.n;
+    return *ok ? w : (Str){};
 }
 
 /* strip a leading "wrap:"/"nowrap:" marker; returns effective wrap flag */
@@ -160,18 +171,12 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
         Str type = {};
         for (size_t k = 0; k + 1 < rest.n; k++) /* id@{ "type": "..." } metadata: keep id, read type */
             if (rest.p[k] == '@' && rest.p[k + 1] == '{') {
-                Str meta = {.p = rest.p + k, .n = rest.n - k};
-                for (size_t q = 0; q + 4 <= meta.n; q++)
-                    if (memcmp(meta.p + q, "type", 4) == 0) {
-                        size_t r = q + 4;
-                        while (r < meta.n && (meta.p[r] == '"' || meta.p[r] == ':' || is_sp(meta.p[r]))) r++;
-                        size_t r0 = r;
-                        while (r < meta.n && meta.p[r] != '"' && meta.p[r] != ',' && meta.p[r] != '}' && !is_sp(meta.p[r])) r++;
-                        type = (Str){.p = meta.p + r0, .n = r - r0};
-                        break;
-                    }
-                const char *close = memchr(meta.p, '}', meta.n);
-                Str tail = close ? (Str){.p = close + 1, .n = meta.n - (size_t)(close + 1 - meta.p)} : (Str){};
+                const char *close = memchr(rest.p + k + 2, '}', rest.n - k - 2);
+                size_t blen = close ? (size_t)(close - rest.p) - k - 2 : rest.n - k - 2;
+                Str body = {.p = rest.p + k + 2, .n = blen}, bk, bv;
+                while (graph_kv_next(&body, &bk, &bv))
+                    if (str_eq(unquote(bk), S("type"))) type = unquote(bv);
+                Str tail = close ? (Str){.p = close + 1, .n = rest.n - (size_t)(close + 1 - rest.p)} : (Str){};
                 tail = str_trim(tail);
                 if (tail.n) { /* "A@{...} as Label": stitch id + tail via a fresh copy */
                     char *o = arena_alloc(p->A, k + 1 + tail.n, 1);
@@ -210,9 +215,21 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
         }
         return MMD_OK;
     }
-    if (str_eq(w, S("autonumber"))) { p->autonumber = true; return MMD_OK; }
-    if (str_starts(w, S("title"))) {
-        Str t = str_trim((Str){.p = line.p + 5, .n = line.n - 5});
+    if (str_eq(w, S("autonumber"))) {
+        Str r = str_trim(rest);
+        if (str_eq(r, S("off"))) { p->autonumber = false; return MMD_OK; }
+        if (r.n) {
+            Str a = word(&r), b = word(&r);
+            int64_t start, step = 1;
+            if (!to_long(a, &start) || (b.n && !to_long(b, &step)) || r.n)
+                return sfail(p, off, "invalid autonumber");
+            p->seq_next = start, p->seq_step = step;
+        }
+        p->autonumber = true;
+        return MMD_OK;
+    }
+    if (str_eq(w, S("title")) || str_eq(w, S("title:"))) {
+        Str t = str_trim(rest);
         if (t.n && t.p[0] == ':') t = str_trim((Str){.p = t.p + 1, .n = t.n - 1});
         p->title = t;
         return MMD_OK;
@@ -234,11 +251,11 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
         p->cur_box = (int32_t)p->boxes.n - 1;
         return MMD_OK;
     }
-    if (str_starts(w, S("accTitle")) || str_starts(w, S("accDescr")) ||
-        str_eq(w, S("links")) || str_eq(w, S("link")) || str_eq(w, S("properties")) || str_eq(w, S("details")))
+    if (str_eq(w, S("links")) || str_eq(w, S("link")) || str_eq(w, S("properties")) || str_eq(w, S("details")))
         return MMD_OK;
     if (str_eq(w, S("activate")) || str_eq(w, S("deactivate"))) {
         Str id = str_trim(rest);
+        if (!id.n) return sfail(p, off, w.n == 8 ? "expected participant after 'activate'" : "expected participant after 'deactivate'");
         ev.kind = w.n == 8 ? EV_ACT : EV_DEACT;
         ev.a = part_get(p, id, &oom);
         if (oom) return MMD_ERR_NOMEM;
@@ -260,6 +277,7 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
         Str a = who, b = {};
         if (cm) { a = str_trim((Str){.p = who.p, .n = (size_t)(cm - who.p)}); b = str_trim((Str){.p = cm + 1, .n = who.n - (size_t)(cm + 1 - who.p)}); }
         ev.kind = EV_NOTE;
+        if (!a.n || (cm && !b.n)) return sfail(p, off, "note needs a participant");
         ev.a = part_get(p, a, &oom);
         ev.b = b.n ? part_get(p, b, &oom) : ev.a;
         if (oom) return MMD_ERR_NOMEM;
@@ -285,7 +303,8 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
     }
     if (str_eq(w, S("end"))) {
         if (!p->open_blk && p->cur_box >= 0) { p->cur_box = -1; return MMD_OK; }
-        if (p->open_blk) p->open_blk--;
+        if (!p->open_blk) return sfail(p, off, "'end' without block");
+        p->open_blk--;
         ev.kind = EV_END;
         return VEC_PUSH(p->A, &p->evs, ev) ? MMD_OK : MMD_ERR_NOMEM;
     }
@@ -311,6 +330,7 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
     if (to.n > 2 && to.p[0] == '(' && to.p[1] == ')') ev.dot_b = true, to = str_trim((Str){.p = to.p + 2, .n = to.n - 2});
     if (!from.n || !to.n) return sfail(p, off, "message needs sender and receiver");
     ev.kind = EV_MSG;
+    if (p->autonumber) ev.numbered = true, ev.seqnum = p->seq_next, p->seq_next += p->seq_step;
     ev.a = part_get(p, from, &oom);
     ev.b = part_get(p, to, &oom);
     if (oom) return MMD_ERR_NOMEM;
@@ -324,6 +344,7 @@ static mmd_status parse_line(SP p[static 1], Str line, size_t off) {
     return VEC_PUSH(p->A, &p->evs, ev) ? MMD_OK : MMD_ERR_NOMEM;
 }
 
+/* first line at y, plain XML; dg_text_lh centres its block and drops empty text, so not that */
 static void text_(Buf b[static 1], Str s, double fs, double x, double y, const char anchor[static 1], const char cls[static 1]) {
     size_t pos = 0;
     Str ln;
@@ -343,8 +364,6 @@ static unsigned nlines(Str s) {
     for (size_t i = 0; i < s.n; i++) k += s.p[i] == '\n';
     return k;
 }
-
-static void sq_pt(Buf b[static 1], double x, double y) { buf_num(b, x); buf_ch(b, ','); buf_num(b, y); }
 
 static void actor_box(Buf b[static 1], const Part pa[static 1], double y, double fs) {
     if (pa->actor) {
@@ -373,14 +392,14 @@ static void actor_box(Buf b[static 1], const Part pa[static 1], double y, double
         buf_lit(b, "<g class=\"actor-man\"><circle cx=\""); buf_num(b, x); buf_lit(b, "\" cy=\""); buf_num(b, t + 22);
         buf_lit(b, "\" r=\"14\"/>");
         if (pa->shape == PS_ENTITY) dg_line(b, x - 14, t + 38, x + 14, t + 38, "actor-line");
-        else { buf_lit(b, "<path class=\"actor-line\" d=\"M"); sq_pt(b, x + 6, t + 3); buf_ch(b, 'L'); sq_pt(b, x - 1, t + 8);
-               buf_ch(b, 'L'); sq_pt(b, x + 6, t + 13); buf_lit(b, "\"/>"); }
+        else { buf_lit(b, "<path class=\"actor-line\" d=\"M"); buf_pt(b, x + 6, t + 3); buf_ch(b, 'L'); buf_pt(b, x - 1, t + 8);
+               buf_ch(b, 'L'); buf_pt(b, x + 6, t + 13); buf_lit(b, "\"/>"); }
         buf_lit(b, "</g>");
         text_(b, pa->label, fs, x, y + ACT_H - 6, "middle", "actor-label");
         return;
     case PS_DATABASE: {
         double rx = 18, ry = 5, top = t + 4, h = 34;
-        buf_lit(b, "<path class=\"actor\" d=\"M"); sq_pt(b, x - rx, top); buf_lit(b, "a"); buf_num(b, rx); buf_ch(b, ','); buf_num(b, ry);
+        buf_lit(b, "<path class=\"actor\" d=\"M"); buf_pt(b, x - rx, top); buf_lit(b, "a"); buf_num(b, rx); buf_ch(b, ','); buf_num(b, ry);
         buf_lit(b, " 0 0 0 "); buf_num(b, 2 * rx); buf_lit(b, ",0a"); buf_num(b, rx); buf_ch(b, ','); buf_num(b, ry);
         buf_lit(b, " 0 0 0 "); buf_num(b, -2 * rx); buf_lit(b, ",0v"); buf_num(b, h); buf_ch(b, 'a'); buf_num(b, rx); buf_ch(b, ',');
         buf_num(b, ry); buf_lit(b, " 0 0 0 "); buf_num(b, 2 * rx); buf_lit(b, ",0v"); buf_num(b, -h); buf_lit(b, "\"/>");
@@ -392,10 +411,10 @@ static void actor_box(Buf b[static 1], const Part pa[static 1], double y, double
     }
     if (pa->shape == PS_QUEUE) { /* horizontal cylinder */
         double x0 = pa->x - pa->w / 2, w = pa->w, ry = ACT_H / 2, rx = 8;
-        buf_lit(b, "<path class=\"actor\" d=\"M"); sq_pt(b, x0 + rx, y); buf_ch(b, 'h'); buf_num(b, w - 2 * rx);
+        buf_lit(b, "<path class=\"actor\" d=\"M"); buf_pt(b, x0 + rx, y); buf_ch(b, 'h'); buf_num(b, w - 2 * rx);
         buf_ch(b, 'a'); buf_num(b, rx); buf_ch(b, ','); buf_num(b, ry); buf_lit(b, " 0 0 1 0,"); buf_num(b, ACT_H);
         buf_ch(b, 'h'); buf_num(b, -(w - 2 * rx)); buf_ch(b, 'a'); buf_num(b, rx); buf_ch(b, ','); buf_num(b, ry);
-        buf_lit(b, " 0 0 1 0,"); buf_num(b, -ACT_H); buf_lit(b, "M"); sq_pt(b, x0 + w - rx, y); buf_ch(b, 'a'); buf_num(b, rx);
+        buf_lit(b, " 0 0 1 0,"); buf_num(b, -ACT_H); buf_lit(b, "M"); buf_pt(b, x0 + w - rx, y); buf_ch(b, 'a'); buf_num(b, rx);
         buf_ch(b, ','); buf_num(b, ry); buf_lit(b, " 0 0 0 0,"); buf_num(b, ACT_H); buf_lit(b, "\"/>");
     } else dg_rect(b, pa->x - pa->w / 2, y, pa->w, ACT_H, 0, "actor");
     unsigned k = nlines(pa->label);
@@ -435,13 +454,8 @@ constexpr char SEQ_DEFS[] =
     "</defs>";
 
 DIAG_FN(seq_render) {
-    SP p = {.A = a, .s = src, .n = n, .msg = msg, .title = title, .cur_box = -1};
-    for (size_t k = 0; k + 4 <= off; k++) /* global wrap from frontmatter/directive config */
-        if (memcmp(src + k, "wrap", 4) == 0) {
-            size_t j = k + 4;
-            while (j < off && (src[j] == '"' || src[j] == '\'' || src[j] == ':' || is_sp(src[j]))) j++;
-            if (j + 4 <= off && memcmp(src + j, "true", 4) == 0) p.wrap = true;
-        }
+    SP p = {.A = a, .msg = msg, .title = title, .cur_box = -1, .seq_next = 1, .seq_step = 1};
+    p.wrap = dcfg_bool("sequence.wrap", dcfg_bool("wrap", false));
     mmd_status st = MMD_OK;
     AUTO_BUF Buf back = {};
     AUTO_BUF Buf mid = {};
@@ -450,6 +464,7 @@ DIAG_FN(seq_render) {
     /* skip header line */
     const char *nl = memchr(src + off, '\n', n - off);
     size_t i = nl ? (size_t)(nl - src) + 1 : n;
+    bool acc_block = false;
     while (i < n) {
         const char *e = memchr(src + i, '\n', n - i);
         size_t le = e ? (size_t)(e - src) : n;
@@ -457,6 +472,9 @@ DIAG_FN(seq_render) {
         size_t loff = (size_t)(line.p - src);
         /* strip trailing comment-free semicolons */
         while (line.n && line.p[line.n - 1] == ';' && !ent_tail(line)) line.n--;
+        if (acc_block) { if (memchr(line.p, '}', line.n)) acc_block = false; i = le + 1; continue; }
+        bool ablk;
+        if (dcfg_is_acc(line, &ablk)) { if (ablk && !memchr(line.p, '}', line.n)) acc_block = true; i = le + 1; continue; }
         if (line.n && !str_starts(line, S("%%")) && (st = parse_line(&p, line, loff))) goto done;
         i = le + 1;
     }
@@ -495,11 +513,10 @@ DIAG_FN(seq_render) {
     if (p.boxes.n) title_h += box_lbl ? lh + 10 : 10;
     for (size_t k = 0; k < P; k++) pa[k].y0 = title_h + ACT_H;
     double y = title_h + ACT_H + 10, minx = pa[0].x - pa[0].w / 2, maxx = pa[P - 1].x + pa[P - 1].w / 2;
-    Act acts[256];
-    size_t nact = 0;
-    Blk blks[64];
-    size_t nblk = 0;
-    unsigned num = 0;
+    Act *acts = ANEW(a, Act, p.evs.n + 1);
+    Blk *blks = ANEW(a, Blk, p.evs.n + 1);
+    if (!acts || !blks) { st = MMD_ERR_NOMEM; goto done; }
+    size_t nact = 0, nblk = 0;
     for (size_t k = 0; k < p.evs.n; k++) {
         const Ev *ev = &p.evs.v[k];
         switch (ev->kind) {
@@ -547,15 +564,14 @@ DIAG_FN(seq_render) {
                     buf_lit(&front, "<circle class=\"seqdot\" cx=\""); buf_num(&front, e ? x2 : x1); buf_lit(&front, "\" cy=\"");
                     buf_num(&front, ly); buf_lit(&front, "\" r=\"5\" fill=\"#333\"/>");
                 }
-            if (p.autonumber) {
-                num++;
+            if (ev->numbered) {
                 buf_lit(&front, "<circle class=\"seqnum\" cx=\""); buf_num(&front, x1); buf_lit(&front, "\" cy=\"");
                 buf_num(&front, ev->a == ev->b ? ly - 30 : ly); buf_lit(&front, "\" r=\"9\"/>");
-                char nb[16];
-                int len = snprintf(nb, sizeof nb, "%u", num);
+                char nb[32];
+                int len = snprintf(nb, sizeof nb, "%lld", (long long)ev->seqnum);
                 if (len > 0) text_(&front, (Str){.p = nb, .n = (size_t)len}, 12, x1, ev->a == ev->b ? ly - 30 : ly, "middle", "seqnum-t");
             }
-            if (ev->act_to && nact < countof(acts)) {
+            if (ev->act_to) {
                 unsigned d = 0;
                 for (size_t q = 0; q < nact; q++) d += acts[q].p == ev->b;
                 acts[nact++] = (Act){.p = ev->b, .y0 = ly, .depth = d};
@@ -612,13 +628,11 @@ DIAG_FN(seq_render) {
             break;
         }
         case EV_BEGIN:
-            if (nblk < countof(blks)) blks[nblk++] = (Blk){.ev = k, .y0 = y, .lo = INT32_MAX, .hi = -1, .xl = 1e300, .xr = -1e300};
+            blks[nblk++] = (Blk){.ev = k, .y0 = y, .lo = INT32_MAX, .hi = -1, .xl = 1e300, .xr = -1e300};
             y += lh + 18;
             break;
         case EV_ELSE:
             if (nblk) {
-                Ev *be = &p.evs.v[blks[nblk - 1].ev];
-                (void)be;
                 p.evs.v[k].a = (int32_t)nblk - 1; /* remember owner depth */
                 p.evs.v[k].b = 0;
                 /* separator drawn at END once x extent known: stash y in text-less slot */
@@ -631,11 +645,10 @@ DIAG_FN(seq_render) {
             Blk bl = blks[--nblk];
             const Ev *be = &p.evs.v[bl.ev];
             if (bl.hi < 0) { bl.lo = 0; bl.hi = (int32_t)P - 1; }
-            double pad = 20 + 10.0 * (double)0;
             unsigned depth = (unsigned)nblk;
-            pad = 60 - 8.0 * depth;
+            double pad = fmax(0, 60 - 8.0 * depth);
             double x0 = pa[bl.lo].x - pad, x1 = pa[bl.hi].x + pad;
-            if (bl.lo == bl.hi) { x0 = pa[bl.lo].x - pa[bl.lo].w / 2 + 8.0 * depth; x1 = pa[bl.lo].x + pa[bl.lo].w / 2 + 60 - 8.0 * depth; }
+            if (bl.lo == bl.hi) { double inset = fmin(8.0 * depth, pa[bl.lo].w / 2); x0 = pa[bl.lo].x - pa[bl.lo].w / 2 + inset; x1 = pa[bl.lo].x + pa[bl.lo].w / 2 + pad; }
             if (bl.xl - 10 < x0) x0 = bl.xl - 10;
             if (bl.xr + 10 > x1) x1 = bl.xr + 10;
             for (size_t q = 0; q < nblk; q++) { /* parents must enclose this block */
@@ -643,7 +656,7 @@ DIAG_FN(seq_render) {
                 if (x1 + 8 > blks[q].xr) blks[q].xr = x1 + 8;
             }
             double y1 = y;
-            if (str_eq(be->kw, S("rect")) || str_eq(be->kw, S("box"))) {
+            if (str_eq(be->kw, S("rect"))) {
                 buf_lit(&back, "<rect x=\""); buf_num(&back, x0); buf_lit(&back, "\" y=\""); buf_num(&back, bl.y0);
                 buf_lit(&back, "\" width=\""); buf_num(&back, x1 - x0); buf_lit(&back, "\" height=\""); buf_num(&back, y1 - bl.y0);
                 buf_lit(&back, "\" fill=\"");
@@ -694,7 +707,7 @@ DIAG_FN(seq_render) {
             break;
         }
         case EV_ACT:
-            if (nact < countof(acts)) {
+            {
                 unsigned d = 0;
                 for (size_t q = 0; q < nact; q++) d += acts[q].p == ev->a;
                 acts[nact++] = (Act){.p = ev->a, .y0 = y - 10, .depth = d};
@@ -742,20 +755,13 @@ DIAG_FN(seq_render) {
     }
     if (back.oom || mid.oom || front.oom || boxes.oom) { st = MMD_ERR_NOMEM; goto done; }
     double m = 50, vx = minx - m, vy = -10, vw = maxx - minx + 2 * m, vh = bottom + ACT_H + 21; /* diagramMarginX 50, diagramMarginY 10 (+1 as mermaid-cli emits) */
-    buf_lit(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"mermaid\" class=\"sequence\" width=\"");
-    buf_num(out, vw); buf_lit(out, "\" height=\""); buf_num(out, vh); buf_lit(out, "\" viewBox=\"");
-    buf_num(out, vx); buf_ch(out, ' '); buf_num(out, vy); buf_ch(out, ' '); buf_num(out, vw); buf_ch(out, ' '); buf_num(out, vh);
-    buf_lit(out, "\" role=\"graphics-document document\" aria-roledescription=\"sequence");
-    dcfg_svg_aria(out);
+    dg_svg_open(out, vx, vy, vw, vh, "sequence", "sequence");
     buf_lit(out, "<style>");
     buf_lit(out, SEQ_CSS);
     dcfg_theme_css(out, "sequence");
     buf_lit(out, "</style>");
     buf_lit(out, SEQ_DEFS);
-    buf_lit(out, "<rect x=\""); buf_num(out, vx); buf_lit(out, "\" y=\""); buf_num(out, vy);
-    buf_lit(out, "\" width=\""); buf_num(out, vw); buf_lit(out, "\" height=\""); buf_num(out, vh); buf_lit(out, "\" fill=\"");
-    { Str bg = dcfg_tv("background"); if (bg.n) buf_str(out, bg); else buf_lit(out, "white"); }
-    buf_lit(out, "\"/>");
+    dg_svg_bg(out, vx, vy, vw, vh, dcfg_tv("background"));
     if (p.title.n) text_(out, p.title, 18, (minx + maxx) / 2, 15, "middle", "title");
     buf_put(out, boxes.n, boxes.p ? boxes.p : "");
     buf_put(out, back.n, back.p ? back.p : "");

@@ -31,7 +31,9 @@ constexpr char CSS[] =
 static const Str FILL[2][4] = {{S("#08427B"), S("#1168BD"), S("#438DD5"), S("#85BBF0")}, {S("#686868"), S("#999999"), S("#B3B3B3"), S("#E6E6E6")}};
 static const Str STROKE[2][4] = {{S("#073B6F"), S("#3C7FC0"), S("#3C7FC0"), S("#78A8D8")}, {S("#8A8A8A"), S("#8A8A8A"), S("#A6A6A6"), S("#D0D0D0")}};
 
-/* next comma-separated argument of in from *i on, commas inside "..." kept; false when exhausted */
+/* mermaid's C4 lexer yields ATTRIBUTE_EMPTY for an empty attribute, so it counts positionally,
+ * and only '"' groups (an unquoted attribute is [^,]+); str_next_item would skip empties and
+ * also group on '\'' and parentheses, shifting positions. Keep this splitter. */
 [[nodiscard]] static bool next_arg(Str in, size_t i[static 1], Str out[static 1]) {
     if (*i > in.n) return false;
     size_t st = *i, j = st;
@@ -63,30 +65,16 @@ static Str named(Str in, Str key) {
 }
 
 /* style values are arbitrary user strings (mermaid passes them through); they are only ever written as
- * presentation-attribute values via put_attr, which escapes everything that could end the attribute. */
+ * presentation-attribute values via buf_xml_attr, which escapes everything that could end the attribute. */
 static bool color_ok(Str c) { return c.n > 0 && c.n <= 256; }
 
-static void put_attr(Buf b[static 1], Str s) {
-    for (size_t i = 0; i < s.n; i++) {
-        unsigned char ch = (unsigned char)s.p[i];
-        switch (ch) {
-        case '&': buf_lit(b, "&amp;"); break;
-        case '<': buf_lit(b, "&lt;"); break;
-        case '>': buf_lit(b, "&gt;"); break;
-        case '"': buf_lit(b, "&quot;"); break;
-        case '\'': buf_lit(b, "&#39;"); break;
-        default: if (ch >= 0x20 && ch != 0x7f) buf_ch(b, (char)ch); /* drop control bytes (invalid in XML) */
-        }
-    }
-}
 
-
-/* first crossing of the segment centre->(ox,oy) with the w*h box around (cx,cy) */
+/* first crossing of the segment centre->(ox,oy) with the w*h box around (cx,cy): the centre is
+ * inside its own box, so the clip interval's far end is that crossing (clamped to the segment) */
 static void rclip(double cx, double cy, double w, double h, double ox, double oy, double x[static 1], double y[static 1]) {
-    double dx = ox - cx, dy = oy - cy;
-    double tx = dx != 0 ? (w / 2) / fabs(dx) : INFINITY, ty = dy != 0 ? (h / 2) / fabs(dy) : INFINITY;
-    double t = fmin(fmin(tx, ty), 1);
-    *x = cx + dx * t, *y = cy + dy * t;
+    double t[2] = {0, 1};
+    if (!seg_box_clip(cx, cy, ox, oy, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, t)) t[1] = 1; /* cannot miss: centre is inside */
+    *x = cx + (ox - cx) * t[1], *y = cy + (oy - cy) * t[1];
 }
 
 typedef struct Lay {
@@ -611,13 +599,11 @@ DIAG_FN(c4_render) {
         }
     }
     for (size_t e = 0; e < g.ne; e++) {
-        int32_t f = g.efrom[e], t = g.eto[e];
-        (void)f, (void)t;
         const double *E = ep + 6 * e;
         double P[4] = {E[0], E[1], E[4], E[5]}, Q0[2] = {E[2], E[3]};
         bool bent = fabs(E[2] - (E[0] + E[4]) / 2) + fabs(E[3] - (E[1] + E[5]) / 2) > 0.5;
         bool lc = rst[e] && color_ok(rst[e]->line);
-        if (lc) { buf_lit(out, "<g class=\"crc\" stroke=\""); put_attr(out, rst[e]->line); buf_lit(out, "\" fill=\""); put_attr(out, rst[e]->line); buf_lit(out, "\">"); }
+        if (lc) { buf_lit(out, "<g class=\"crc\" stroke=\""); buf_xml_attr(out, rst[e]->line); buf_lit(out, "\" fill=\""); buf_xml_attr(out, rst[e]->line); buf_lit(out, "\">"); }
         buf_lit(out, "<path class=\"cr\"");
         buf_lit(out, " d=\"M"); buf_pt(out, P[0], P[1]);
         if (bent) { buf_ch(out, 'Q'); buf_pt(out, Q0[0], Q0[1]); buf_ch(out, ' '); } else buf_ch(out, 'L');
@@ -634,14 +620,14 @@ DIAG_FN(c4_render) {
         Str fill_s = u && color_ok(u->bg) ? u->bg : FILL[c->ext][c->kind];
         Str stroke_s = u && color_ok(u->border) ? u->border : STROKE[c->ext][c->kind];
         buf_lit(out, "<g class=\"c4-element\" fill=\"");
-        if (u && color_ok(u->font)) put_attr(out, u->font);
+        if (u && color_ok(u->font)) buf_xml_attr(out, u->font);
         else if (dark) buf_lit(out, "#fff");
         else buf_lit(out, "#000");
         buf_lit(out, "\">");
         double lt = g.ny[v] - lab[v] / 2; /* label stack top */
         if (c->form == F_DB) {
             double ry = cyl_r(w);
-            buf_lit(out, "<path fill=\""); put_attr(out, fill_s); buf_lit(out, "\" stroke=\""); put_attr(out, stroke_s);
+            buf_lit(out, "<path fill=\""); buf_xml_attr(out, fill_s); buf_lit(out, "\" stroke=\""); buf_xml_attr(out, stroke_s);
             buf_lit(out, "\" d=\"M"); buf_pt(out, x0, y0 + ry);
             buf_lit(out, "a"); buf_num(out, w / 2); buf_ch(out, ','); buf_num(out, ry); buf_lit(out, " 0 0 1 "); buf_num(out, w); buf_lit(out, ",0");
             buf_lit(out, "v"); buf_num(out, h - 2 * ry);
@@ -651,7 +637,7 @@ DIAG_FN(c4_render) {
             lt = y0 + 1.5 * ry + (h - 1.5 * ry - lab[v]) / 2;
         } else if (c->form == F_QUEUE) {
             double rx = h / 2 / (2.5 + h / 50);
-            buf_lit(out, "<path fill=\""); put_attr(out, fill_s); buf_lit(out, "\" stroke=\""); put_attr(out, stroke_s);
+            buf_lit(out, "<path fill=\""); buf_xml_attr(out, fill_s); buf_lit(out, "\" stroke=\""); buf_xml_attr(out, stroke_s);
             buf_lit(out, "\" d=\"M"); buf_pt(out, x0 + rx, y0);
             buf_lit(out, "h"); buf_num(out, w - 2 * rx);
             buf_lit(out, "a"); buf_num(out, rx); buf_ch(out, ','); buf_num(out, h / 2); buf_lit(out, " 0 0 1 0,"); buf_num(out, h);
@@ -661,14 +647,14 @@ DIAG_FN(c4_render) {
             buf_lit(out, "a"); buf_num(out, rx); buf_ch(out, ','); buf_num(out, h / 2); buf_lit(out, " 0 0 0 0,"); buf_num(out, h); buf_lit(out, "\"/>");
         } else if (c->kind == K_PERSON) { /* mermaid 11: rounded body with a large head circle above it */
             double r = head_r(w), by = y0 + 2 * r - 0.27 * r, bh = h - (by - y0);
-            buf_lit(out, "<rect fill=\""); put_attr(out, fill_s); buf_lit(out, "\" stroke=\""); put_attr(out, stroke_s);
+            buf_lit(out, "<rect fill=\""); buf_xml_attr(out, fill_s); buf_lit(out, "\" stroke=\""); buf_xml_attr(out, stroke_s);
             buf_lit(out, "\" rx=\""); buf_num(out, fmin(w * 0.177, bh * 0.45)); buf_lit(out, "\" x=\""); buf_num(out, x0); buf_lit(out, "\" y=\""); buf_num(out, by);
             buf_lit(out, "\" width=\""); buf_num(out, w); buf_lit(out, "\" height=\""); buf_num(out, bh); buf_lit(out, "\"/>");
-            buf_lit(out, "<circle fill=\""); put_attr(out, fill_s); buf_lit(out, "\" stroke=\""); put_attr(out, stroke_s);
+            buf_lit(out, "<circle fill=\""); buf_xml_attr(out, fill_s); buf_lit(out, "\" stroke=\""); buf_xml_attr(out, stroke_s);
             buf_lit(out, "\" cx=\""); buf_num(out, cx); buf_lit(out, "\" cy=\""); buf_num(out, y0 + r); buf_lit(out, "\" r=\""); buf_num(out, r); buf_lit(out, "\"/>");
             lt = by + (bh - lab[v]) / 2;
         } else {
-            buf_lit(out, "<rect rx=\"2.5\" fill=\""); put_attr(out, fill_s); buf_lit(out, "\" stroke=\""); put_attr(out, stroke_s);
+            buf_lit(out, "<rect rx=\"2.5\" fill=\""); buf_xml_attr(out, fill_s); buf_lit(out, "\" stroke=\""); buf_xml_attr(out, stroke_s);
             buf_lit(out, "\" x=\""); buf_num(out, x0); buf_lit(out, "\" y=\""); buf_num(out, y0);
             buf_lit(out, "\" width=\""); buf_num(out, w); buf_lit(out, "\" height=\""); buf_num(out, h); buf_lit(out, "\"/>");
         }
@@ -695,7 +681,7 @@ DIAG_FN(c4_render) {
     }
     for (size_t e = 0; e < g.ne; e++) { /* labels last so a user-offset label is never hidden under a box */
         bool tc = rst[e] && color_ok(rst[e]->text);
-        if (tc) { buf_lit(out, "<g fill=\""); put_attr(out, rst[e]->text); buf_lit(out, "\">"); }
+        if (tc) { buf_lit(out, "<g fill=\""); buf_xml_attr(out, rst[e]->text); buf_lit(out, "\">"); }
         Str l = g.elabel[e];
         const char *nl = memchr(l.p, '\n', l.n);
         Str l1 = nl ? (Str){.p = l.p, .n = (size_t)(nl - l.p)} : l;

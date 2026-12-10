@@ -41,7 +41,6 @@ DIAG_FN(packet_render) {
     uint32_t next = 0;
     while (dg_next_line(&it, &line, &lo)) {
         if (str_starts(line, S("title"))) { title = str_trim((Str){.p = line.p + 5, .n = line.n - 5}); continue; }
-        if (str_starts(line, S("acc"))) continue;
         Str s = line;
         Field f = {};
         if (s.p[0] == '+') {
@@ -75,6 +74,26 @@ DIAG_FN(packet_render) {
     if (title.n) {
         double hw = text_width(title, TF) / 2;
         bb.x0 = fmin(bb.x0, W / 2 - hw), bb.x1 = fmax(bb.x1, W / 2 + hw);
+    }
+    for (size_t i = 0; i < fv.n; i++) { /* field labels are centred on their block and can spill past the rows */
+        const Field *f = &fv.v[i];
+        for (uint32_t s = f->s; s <= f->e;) {
+            uint32_t row = s / BPR, e = f->e < (row + 1) * BPR - 1 ? f->e : (row + 1) * BPR - 1;
+            double x = 1 + (s % BPR) * BW, w = (e - s + 1) * BW - PX, y = row * (RH + PY) + PY;
+            BBox t = dg_tbox(f->label, LF, LF * 1.5, x + w / 2, y + RH / 2, false, "middle", TB_MIDDLE);
+            bb_add(&bb, t.x0, t.y0, t.x1, t.y1);
+            if (BITS) {
+                char nb2[16];
+                double by = y - 1 - BF / 2;
+                t = dg_tbox((Str){.p = nb2, .n = (size_t)snprintf(nb2, sizeof nb2, "%u", s)}, BF, BF * 1.5, e == s ? x + w / 2 : x, by, false, e == s ? "middle" : "start", TB_MIDDLE);
+                bb_add(&bb, t.x0, t.y0, t.x1, t.y1);
+                if (e != s) {
+                    t = dg_tbox((Str){.p = nb2, .n = (size_t)snprintf(nb2, sizeof nb2, "%u", e)}, BF, BF * 1.5, x + w, by, false, "end", TB_MIDDLE);
+                    bb_add(&bb, t.x0, t.y0, t.x1, t.y1);
+                }
+            }
+            s = e + 1;
+        }
     }
     if (!buf_reserve(out, 1024 + fv.n * 400)) return MMD_ERR_NOMEM;
     char css[320];

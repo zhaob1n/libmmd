@@ -46,10 +46,6 @@ typedef struct U {
  * <<stereotype>>, :::classes */
 typedef struct Decl { Str id, label, meta, stereo, cls; Kind shape; bool has_label; } Decl;
 
-static bool id_ch(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (unsigned char)c >= 0x80;
-}
-
 static void skip(Str l[static 1]) { while (l->n && is_sp(l->p[0])) l->p++, l->n--; }
 static void adv(Str l[static 1], size_t k) { l->p += k, l->n -= k; }
 
@@ -66,7 +62,7 @@ static bool quoted(Str l[static 1], Str out[static 1]) {
 static Str word_id(Arena a[static 1], Str s) {
     char *o = ANEW(a, char, s.n + 1);
     if (!o) return (Str){};
-    for (size_t i = 0; i < s.n; i++) o[i] = (unsigned char)s.p[i] < 0x80 && id_ch(s.p[i]) ? s.p[i] : '_';
+    for (size_t i = 0; i < s.n; i++) o[i] = (unsigned char)s.p[i] < 0x80 && is_word_byte((unsigned char)s.p[i]) ? s.p[i] : '_';
     return (Str){.p = o, .n = s.n};
 }
 
@@ -103,7 +99,7 @@ static const char *decl(U u[static 1], Str l[static 1], Decl d[static 1]) {
         d->has_label = true;
     } else {
         size_t k = 0;
-        while (k < l->n && id_ch(l->p[k])) k++;
+        k = scan_id(l->n, l->p, k);
         if (!k) return "expected an identifier";
         d->id = (Str){.p = l->p, .n = k};
         adv(l, k);
@@ -150,7 +146,7 @@ static const char *decl(U u[static 1], Str l[static 1], Decl d[static 1]) {
         } else if (l->n >= 3 && !memcmp(l->p, ":::", 3)) {
             adv(l, 3);
             size_t k = 0;
-            while (k < l->n && (id_ch(l->p[k]) || l->p[k] == '-' || l->p[k] == ',')) k++;
+            while (k < l->n) { size_t e = scan_id(l->n, l->p, k); if (e > k) k = e; else if (l->p[k] == '-' || l->p[k] == ',') k++; else break; }
             for (size_t i = 0, s = 0; i <= k; i++) { /* a,b → "a b" */
                 if (i < k && l->p[i] != ',') continue;
                 if (i > s && !graph_add_class(u->a, &d->cls, (Str){.p = l->p + s, .n = i - s})) return OOM;
@@ -352,7 +348,7 @@ static bool arrow_at(Str l, Arw o[static 1]) {
     if (i < 2) return false;
     o->dashes = (int)i;
     if (i < n && p[i] == '>') o->e = AH_ARROW, o->len = i + 1;
-    else if (i < n && (p[i] == 'o' || p[i] == 'x') && (i + 1 == n || !id_ch(p[i + 1]))) o->e = p[i] == 'o' ? AH_CIRCLE : AH_CROSS, o->len = i + 1;
+    else if (i < n && (p[i] == 'o' || p[i] == 'x') && (i + 1 == n || scan_id(n, p, i + 1) == i + 1)) o->e = p[i] == 'o' ? AH_CIRCLE : AH_CROSS, o->len = i + 1;
     else o->len = i, o->plain = true;
     return true;
 }
@@ -361,7 +357,7 @@ static const char *relation(U u[static 1], const Decl from[static 1], Str l[stat
     Rel r = {.len = 1};
     skip(l);
     size_t k = 0; /* edge id: `name@` right before the arrow */
-    while (k < l->n && id_ch(l->p[k])) k++;
+    k = scan_id(l->n, l->p, k);
     if (k && k < l->n && l->p[k] == '@' && k + 1 < l->n && l->p[k + 1] != '{') r.id = (Str){.p = l->p, .n = k}, adv(l, k + 1);
     Arw a;
     if (!arrow_at(*l, &a)) return "expected a relationship arrow";
@@ -576,13 +572,6 @@ static Str guillemets(Arena a[static 1], Str s, bool nl) { /* «s» (then a line
     return (Str){.p = o, .n = s.n + 4 + nl};
 }
 
-static Str concat(Arena a[static 1], Str x, Str y) {
-    char *o = ANEW(a, char, x.n + y.n + 1);
-    if (!o) return (Str){};
-    if (x.n) memcpy(o, x.p, x.n);
-    if (y.n) memcpy(o + x.n, y.p, y.n);
-    return (Str){.p = o, .n = x.n + y.n};
-}
 
 #define UC_TAIL "#mermaid .bm{fill:none;}#mermaid .ic{fill:#1976d2;stroke:#0d47a1;stroke-width:1px;}#mermaid .iq{fill:#ffffff;font-size:20px;}"
 constexpr char NEO_CSS[] =
@@ -718,7 +707,7 @@ DIAG_FN(usecase_render) {
             if (e->kind != K_JSON && lab.n && !(lab = wrap(a, lab, fs)).n) return MMD_ERR_NOMEM;
             if (e->stereo.n && e->kind != K_ACTOR) {
                 Str st = guillemets(a, e->stereo, true);
-                if (!st.n || !(lab = concat(a, st, lab)).n) return MMD_ERR_NOMEM;
+                if (!st.n || !(lab = STR_CAT(a, st, lab)).n) return MMD_ERR_NOMEM;
             }
             g.nlabel[v] = lab;
             unsigned ln;
@@ -739,10 +728,10 @@ DIAG_FN(usecase_render) {
                 double kw = 0, vw = 0, rh = 0;
                 for (size_t r = 0; r < e->rows.n; r++) {
                     double t;
-                    unsigned tn;
-                    meas(e->rows.v[r].key, 14, &t, &tn), kw = fmax(kw, t);
-                    meas(e->rows.v[r].val, 14, &t, &tn), vw = fmax(vw, t);
-                    rh += tn * 21 + 8;
+                    unsigned kn, vn;
+                    meas(e->rows.v[r].key, 14, &t, &kn), kw = fmax(kw, t);
+                    meas(e->rows.v[r].val, 14, &t, &vn), vw = fmax(vw, t);
+                    rh += (kn > vn ? kn : vn) * 21 + 8;
                 }
                 w = fmax(fmax(WRAP, w) + 16, kw + vw + 32) + 2, h = lh + 8 + rh + 2;
                 break;

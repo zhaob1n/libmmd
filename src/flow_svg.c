@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "dgraph.h"
 #include "graph.h"
 #include "rich.h"
 #include "text.h"
@@ -23,8 +24,8 @@ static const Theme THEMES[] = {
 static_assert(countof(THEMES) == MMD_THEME_NEUTRAL + 1, "theme table covers mmd_theme");
 
 
-static void emit_css(Buf b[static 1], const Theme t[static 1]) {
-    buf_lit(b, "#mermaid{font-family:"); buf_cstr(b, t->font); buf_lit(b, ";font-size:16px;fill:"); buf_cstr(b, t->text); buf_lit(b, ";}");
+static void emit_css(Buf b[static 1], const Theme t[static 1], double fs) {
+    buf_lit(b, "#mermaid{font-family:"); buf_cstr(b, t->font); buf_lit(b, ";font-size:"); buf_num(b, fs); buf_lit(b, "px;fill:"); buf_cstr(b, t->text); buf_lit(b, ";}");
     buf_lit(b, "#mermaid .node rect,#mermaid .node circle,#mermaid .node ellipse,#mermaid .node polygon,#mermaid .node path{fill:");
     buf_cstr(b, t->node_fill); buf_lit(b, ";stroke:"); buf_cstr(b, t->node_stroke); buf_lit(b, ";stroke-width:1px;}");
     buf_lit(b, "#mermaid .flowchart-link{stroke:"); buf_cstr(b, t->line); buf_lit(b, ";fill:none;stroke-width:1px;}#mermaid .thick{stroke-width:3.5px;}#mermaid .dotted{stroke-dasharray:3;}");
@@ -63,56 +64,25 @@ constexpr char DEFS[] =
     "<path d=\"M 1 1 L 10 10 M 10 1 L 1 10\" class=\"marker\" style=\"stroke-width:2px\"/></marker>"
     "</defs>";
 
-/* emit css list "a:b,c:d" as "a:b;c:d" ; text=true picks color->fill only */
-static void css_out(Buf b[static 1], Str css, bool text) {
-    size_t i = 0;
-    while (i < css.n) {
-        size_t st = i;
-        int depth = 0;
-        while (i < css.n && !(css.p[i] == ',' && depth == 0) && css.p[i] != ';') {
-            if (css.p[i] == '(') depth++;
-            else if (css.p[i] == ')') depth--;
-            i++;
-        }
-        Str decl = str_trim((Str){.p = css.p + st, .n = i - st});
-        i++;
-        if (!decl.n) continue;
-        bool is_color = str_starts(decl, S("color"));
-        if (text) {
-            if (!is_color) continue;
-            const char *c = memchr(decl.p, ':', decl.n);
-            if (!c) continue;
-            buf_lit(b, "fill:");
-            buf_xml(b, str_trim((Str){.p = c + 1, .n = decl.n - (size_t)(c + 1 - decl.p)}));
-            buf_ch(b, ';');
-        } else {
-            if (is_color) continue;
-            buf_xml(b, decl);
-            buf_ch(b, ';');
-        }
-    }
-}
 
-static Str find_classdef(const Graph g[static 1], Str name) {
-    for (size_t i = 0; i < g->classdefs.n; i++)
-        if (str_eq(g->classdefs.v[i].name, name)) return g->classdefs.v[i].css;
-    return (Str){};
+/* a self-loop on a hidden (subgraph-ref) node has no place to draw: skip it in bbox, path and label alike */
+static bool hidden_self_loop(const Graph g[static 1], size_t e) {
+    int32_t v = g->efrom[e];
+    return v != NONE && v == g->eto[e] && (g->nflags[v] & NF_HIDDEN);
+}
+static bool synth_self_loop(const Graph g[static 1], size_t e) {
+    int32_t v = g->efrom[e];
+    return v != NONE && v == g->eto[e] && !(g->nflags[v] & NF_HIDDEN) && !(g->eflags[e] & EF_LOOPPTS);
 }
 
 void flow_style_attr(Buf b[restrict static 1], const Graph g[restrict static 1], Str classes, Str style, bool text, bool node) {
+    if (!g->classdefs.n && !style.n) return; /* the common case, without three calls into dgraph */
     size_t mark = b->n;
     buf_lit(b, " style=\"");
     size_t body = b->n;
-    if (node) css_out(b, find_classdef(g, S("default")), text);
-    Str cl = classes;
-    while (cl.n) {
-        const char *sp = memchr(cl.p, ' ', cl.n);
-        size_t len = sp ? (size_t)(sp - cl.p) : cl.n;
-        css_out(b, find_classdef(g, (Str){.p = cl.p, .n = len}), text);
-        cl.p += len; cl.n -= len;
-        if (cl.n) cl.p++, cl.n--;
-    }
-    css_out(b, style, text);
+    if (node) dg_class_css(b, g, S("default"), text);
+    dg_class_css(b, g, classes, text);
+    dg_css_out(b, style, text);
     if (b->n == body) { b->n = mark; return; }
     buf_ch(b, '"');
 }
@@ -279,14 +249,16 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     for (size_t s = 0; s < g->ns; s++)
         if (g->sw[s] > 0) bb_add(&bb, g->sx[s], g->sy[s], g->sx[s] + g->sw[s], g->sy[s] + g->sh[s]);
     for (size_t e = 0; e < g->ne; e++) {
-        const double *P = g->pts.v + g->eptoff[e];
-        for (uint32_t i = 0; i < g->eptn[e]; i++) bb_add(&bb, P[2 * i], P[2 * i + 1], P[2 * i], P[2 * i + 1]);
-        if (g->elw[e] > 0 && (g->eptn[e] || g->efrom[e] == g->eto[e]))
+        bool hidden_self = hidden_self_loop(g, e);
+        if (!hidden_self) {
+            const double *P = g->pts.v + g->eptoff[e];
+            for (uint32_t i = 0; i < g->eptn[e]; i++) bb_add(&bb, P[2 * i], P[2 * i + 1], P[2 * i], P[2 * i + 1]);
+        }
+        if (g->elw[e] > 0 && !hidden_self && (g->eptn[e] || g->efrom[e] == g->eto[e]))
             bb_add(&bb, g->elx[e] - g->elw[e] / 2, g->ely[e] - g->elh[e] / 2, g->elx[e] + g->elw[e] / 2, g->ely[e] + g->elh[e] / 2);
-        if (g->efrom[e] == g->eto[e] && !(g->nflags[g->efrom[e]] & NF_HIDDEN) && !(g->eflags && (g->eflags[e] & EF_LOOPPTS))) {
+        if (synth_self_loop(g, e)) {
             int32_t v = g->efrom[e];
-            unsigned k = 0; /* same nesting index as the drawn loop; include its control polygon */
-            for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
+            unsigned k = selfloop_index(g, e); /* same nesting index as the drawn loop */
             double x = g->nx[v] + g->nw[v] / 2, q = g->nh[v] / 4 + selfloop_u(k);
             bb_add(&bb, x, g->ny[v] - q, x + selfloop_r(k), g->ny[v] + q);
         }
@@ -295,25 +267,16 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     double title_h = g->title.n ? 30 : 0;
     double m = 8, vx = bb.x0 - m, vy = bb.y0 - m - title_h, vw = bb.x1 - bb.x0 + 2 * m, vh = bb.y1 - bb.y0 + 2 * m + title_h;
 
-    buf_lit(b, "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"mermaid\" class=\"flowchart\" width=\"");
-    buf_num(b, vw); buf_lit(b, "\" height=\""); buf_num(b, vh);
-    buf_lit(b, "\" viewBox=\""); buf_num(b, vx); buf_ch(b, ' '); buf_num(b, vy); buf_ch(b, ' ');
-    buf_num(b, vw); buf_ch(b, ' '); buf_num(b, vh);
-    buf_lit(b, "\" role=\"graphics-document document\" aria-roledescription=\"flowchart-v2");
-    dcfg_svg_aria(b); /* closes the tag; <title>/<desc> from accTitle/accDescr */
+    dg_svg_open(b, vx, vy, vw, vh, "flowchart", "flowchart-v2");
     buf_lit(b, "<style>");
     const Theme *th = &THEMES[g->theme <= MMD_THEME_NEUTRAL && g->theme ? g->theme : MMD_THEME_DEFAULT];
-    emit_css(b, th);
+    emit_css(b, th, fs);
     dcfg_theme_css(b, "flowchart"); /* themeVariables overrides, same table as the other diagrams */
     for (size_t e = 0; e < g->ne; e++) if (g->eflags[e] & EF_ANIM) { buf_lit(b, ANIM_CSS); break; }
     buf_lit(b, "</style>");
     buf_lit(b, DEFS);
-    buf_lit(b, "<rect x=\""); buf_num(b, vx); buf_lit(b, "\" y=\""); buf_num(b, vy);
-    buf_lit(b, "\" width=\""); buf_num(b, vw); buf_lit(b, "\" height=\""); buf_num(b, vh);
-    buf_lit(b, "\" fill=\"");
     Str bgv = dcfg_tv("background");
-    if (bgv.n) buf_str(b, bgv); else buf_cstr(b, th->bg);
-    buf_lit(b, "\"/>");
+    dg_svg_bg(b, vx, vy, vw, vh, bgv.n ? bgv : (Str){.p = th->bg, .n = strlen(th->bg)});
     if (g->title.n) text_lines(b, g->title, 18, (bb.x0 + bb.x1) / 2, bb.y0 - title_h / 2, "title");
     buf_lit(b, "<g class=\"root\"><g class=\"clusters\">");
     /* parents before children */
@@ -333,7 +296,8 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     for (size_t i = 0; i < g->linkstyles.n; i++) if (g->linkstyles.v[i].idx < 0) lsdef = g->linkstyles.v[i].css;
     for (size_t e = 0; e < g->ne; e++) {
         if (g->estroke[e] == ST_INVISIBLE) continue;
-        bool self = g->efrom[e] == g->eto[e] && !(g->eflags && (g->eflags[e] & EF_LOOPPTS));
+        bool self = synth_self_loop(g, e);
+        if (hidden_self_loop(g, e)) continue;
         if (!g->eptn[e] && !self) continue;
         buf_lit(b, "<path id=\"");
         if (g->eid && g->eid[e].n) buf_xml(b, g->eid[e]);
@@ -344,13 +308,12 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
         buf_lit(b, "\" class=\"flowchart-link");
         if (g->estroke[e] == ST_THICK) buf_lit(b, " thick");
         else if (g->estroke[e] == ST_DOTTED) buf_lit(b, " dotted");
-        if (g->eflags && (g->eflags[e] & EF_ANIM))
+        if (g->eflags[e] & EF_ANIM)
             buf_cstr(b, (g->eflags[e] & EF_ANIM_SLOW) ? " edge-animation-slow" : " edge-animation-fast");
         buf_lit(b, "\" d=\"");
         if (self) {
             int32_t v = g->efrom[e];
-            unsigned k = 0; /* nest repeated self-loops so they stay distinct */
-            for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
+            unsigned k = selfloop_index(g, e); /* nest repeated self-loops so they stay distinct */
             double x = g->nx[v] + g->nw[v] / 2, y = g->ny[v], q = g->nh[v] / 4, r = selfloop_r(k), u = selfloop_u(k);
             buf_ch(b, 'M'); pt(b, x, y - q);
             buf_ch(b, 'C'); pt(b, x + r, y - q - u); buf_ch(b, ' '); pt(b, x + r, y + q + u);
@@ -358,13 +321,13 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
         } else if (g->curve != CURVE_BASIS) other_path(b, g->curve, g->eptn[e], g->pts.v + g->eptoff[e]);
         else dg_basis(b, g->eptn[e], g->pts.v + g->eptoff[e]);
         buf_ch(b, '"');
-        {
+        if (lsdef.n || g->linkstyles.n) {
             size_t mark = b->n;
             buf_lit(b, " style=\"");
             size_t body = b->n;
-            css_out(b, lsdef, false);
+            dg_css_out(b, lsdef, false);
             for (size_t i = 0; i < g->linkstyles.n; i++)
-                if (g->linkstyles.v[i].idx == (int32_t)e) css_out(b, g->linkstyles.v[i].css, false);
+                if (g->linkstyles.v[i].idx == (int32_t)e) dg_css_out(b, g->linkstyles.v[i].css, false);
             if (b->n == body) b->n = mark;
             else buf_ch(b, '"');
         }
@@ -376,6 +339,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     buf_lit(b, "</g><g class=\"edgeLabels\">");
     for (size_t e = 0; e < g->ne; e++) {
         if (!g->elabel[e].n || g->estroke[e] == ST_INVISIBLE) continue;
+        if (hidden_self_loop(g, e)) continue;
         if (!g->eptn[e] && g->efrom[e] != g->eto[e]) continue;
         double x = g->elx[e], y = g->ely[e], w = g->elw[e], h = g->elh[e];
         buf_lit(b, "<g class=\"edgeLabel\"><rect class=\"background\" x=\""); buf_num(b, x - w / 2);

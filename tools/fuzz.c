@@ -1,6 +1,9 @@
 /* fuzz: mutation fuzzer. Feeds mutated corpus files to a (sanitizer) build of the CLI on stdin and
  * reports what crashed it.
  * usage: build/release/tools/fuzz [BIN=build/asan/mmd] [N=1000] [SEED=1]
+ * Each case runs under a 10 s timeout (and, for a non-ASan binary, a 1 GiB address-space cap);
+ * a timeout is a crash finding like any other, reported as TIMEOUT. ASan binaries get no
+ * address-space cap: their shadow memory is terabytes of address space.
  * FUZZ_GLOB picks the seed corpus, relative to the repository root (default: the .mmd files of
  * tests/cases), taken in sorted order. A crash is an exit status other than 0 and 1 (death by a signal
  * included) or a sanitizer report on stderr. Each crashing input is saved under $TMPDIR and printed as
@@ -8,6 +11,7 @@
  * with the stderr bytes escaped (\n, \t, \r, \\, \xHH) to keep one line per crash.
  * The last line is "N cases, K crashes"; the exit status is 1 when K > 0.
  * The mutations are those of the Python fuzzer this replaces (random.Random), seed for seed. */
+#include <signal.h>
 #include "qa/qa.h"
 
 #include <unistd.h>
@@ -70,7 +74,7 @@ typedef struct fuzz_case {
     char *in;
     size_t len;
     qa_res res;
-    bool crash;
+    bool crash, timeout;
 } fuzz_case;
 typedef struct fuzz { const char *bin; fuzz_case *c; } fuzz;
 
@@ -85,25 +89,21 @@ static void splice(qa_buf s[static 1], size_t p, size_t del, size_t n, const cha
 static void run(size_t i, void *ctx) {
     fuzz *f = ctx;
     fuzz_case *c = &f->c[i];
-    c->res = qa_run(&(qa_cmd){.argv = QA_ARGV(f->bin), .in = c->in, .in_len = c->len});
+    c->res = qa_run(&(qa_cmd){.argv = QA_ARGV(f->bin), .in = c->in, .in_len = c->len, .timeout = 10,
+                              .as_limit = strstr(f->bin, "asan") ? 0 : (size_t)1 << 30});
     free(c->res.out);
-    c->crash = (c->res.code != 0 && c->res.code != 1) || memmem(c->res.err, c->res.err_len, "ERROR: AddressSanitizer", 23) ||
+    c->timeout = c->res.code == -SIGALRM; /* SIGALRM from qa_cmd.timeout */
+    c->crash = c->timeout || (c->res.code != 0 && c->res.code != 1) || memmem(c->res.err, c->res.err_len, "ERROR: AddressSanitizer", 23) ||
                memmem(c->res.err, c->res.err_len, "runtime error", 13);
 }
 
-static unsigned long number(const char *s) {
-    char *end;
-    unsigned long v = strtoul(s, &end, 10);
-    if (end == s || *end) qa_die("not a whole number: %s", s);
-    return v;
-}
 
 int main(int argc, char *argv[]) {
     qa_at_root(argc, argv);
     if (argc > 4) qa_die("usage: fuzz [BIN] [N] [SEED]");
     fuzz f = {.bin = argc > 1 ? argv[1] : "build/asan/mmd"};
-    size_t n = argc > 2 ? number(argv[2]) : 1000;
-    unsigned long seed = argc > 3 ? number(argv[3]) : 1;
+    size_t n = argc > 2 ? (size_t)qa_number(argv[2]) : 1000;
+    unsigned long seed = argc > 3 ? (unsigned long)qa_number(argv[3]) : 1;
     const char *pattern = getenv("FUZZ_GLOB");
     qa_strs files = {};
     qa_glob(&files, pattern ? pattern : "tests/cases/*.mmd");
@@ -148,7 +148,7 @@ int main(int argc, char *argv[]) {
         char *path = qa_fmt("%s/mmd-crash%lu_%zu.XXXXXX.mmd", tmp && *tmp ? tmp : "/tmp", seed, ++bad);
         int fd = mkstemps(path, 4);
         if (fd < 0 || write(fd, c->in, c->len) != (ssize_t)c->len || close(fd) != 0) qa_die("%s: %m", path);
-        printf("CRASH %s %d ", path, c->res.code);
+        printf("%s %s %d ", c->timeout ? "TIMEOUT" : "CRASH", path, c->res.code);
         for (size_t k = 0; k < c->res.err_len && k < 300; k++) {
             unsigned char ch = (unsigned char)c->res.err[k];
             if (ch == '\n') fputs("\\n", stdout);

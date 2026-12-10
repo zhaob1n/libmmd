@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     while (fgets(line, sizeof line, in)) {
         line[strcspn(line, "\n")] = 0;
         char *t1 = strchr(line, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : nullptr;
-        if (!t2) continue;
+        if (!t2) { if (*line && bad++ < 40) printf("FAIL d3fmt: bad line: %s\n", line); continue; }
         *t1 = *t2 = 0;
         uint64_t bits = strtoull(t1 + 1, nullptr, 16);
         double v;
@@ -31,8 +31,10 @@ int main(int argc, char **argv) {
         n++;
         if (strcmp(got, t2 + 1) && bad++ < 40) printf("FAIL d3fmt \"%s\"(%.17g): \"%s\", d3 \"%s\"\n", line, v, got, t2 + 1);
     }
+    bool err = ferror(in) != 0;
     fclose(in);
     free(b.p);
     printf("d3fmt: %u cases, %u failed\n", n, bad);
-    return bad != 0;
+    if (err) fputs("d3fmt: read failed\n", stderr);
+    return err || n == 0 || bad != 0;
 }

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "utf8.h"
 /* ---- JavaScript's Number methods, on x >= 0 ----
  * toFixed, toExponential and toPrecision take the larger of two equally near results, where
  * glibc's printf rounds half to even. printf's expansions are exact at any precision, so take
@@ -38,13 +39,12 @@ static size_t put_exp(char o[static 8], int e) {
     return 2 + (size_t)snprintf(o + 2, 6, "%d", abs(e));
 }
 
-/* x.toExponential(f); f < 0: as many digits as x needs */
+/* x.toExponential(f); f >= 0 always (after_align clamps precision) */
 static size_t to_exp(double x, int f, char o[static 40]) {
     char d[21];
     int e = 0;
     size_t k;
-    if (x == 0) k = f < 0 ? 1 : (size_t)f + 1, memset(d, '0', k);
-    else if (f < 0) k = num_shortest(x, d, &e), e--;
+    if (x == 0) k = (size_t)f + 1, memset(d, '0', k);
     else k = (size_t)f + 1, e = sig_digits(x, f + 1, d);
     size_t n = 0;
     o[n++] = d[0];
@@ -238,7 +238,7 @@ static size_t group(const char *v, size_t n, long width, char o[static 1]) {
 
 static size_t cps(const char *s, size_t n) { /* JavaScript's length: every character here is in the BMP */
     size_t c = 0;
-    for (size_t i = 0; i < n; i++) c += ((unsigned char)s[i] & 0xC0) != 0x80;
+    for (size_t i = 0; i < n;) { bool valid; i += utf8_step(n, (const uint8_t *)s, i, &valid); c++; }
     return c;
 }
 

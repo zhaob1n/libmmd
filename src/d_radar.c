@@ -10,8 +10,7 @@
 #include "text.h"
 
 typedef struct Axis { Str id, label; } Axis;
-/* mermaid 11 default cScale (radarCurve-N) */
-constexpr char COL[][8] = {"#8686ff", "#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2", "#ff8686", "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
+/* mermaid 11 default cScale (radarCurve-N): DCFG_CSCALE */
 typedef struct Curve { Str id, label; uint32_t v0; } Curve;
 
 /* the radar theme variables mermaid's styles read (themeVariables.radar.*); its config section's
@@ -58,7 +57,6 @@ DIAG_FN(radar_render) {
         Str rest = line, w = dg_word(&rest);
         rest = str_trim(rest);
         if (str_eq(w, S("title"))) { title = rest; continue; }
-        if (str_starts(w, S("acc"))) continue;
         double d;
         if (str_eq(w, S("max"))) { if (!dg_parse_num(rest, &vmax)) return diag_fail(err_off, msg, lo, "bad max"); continue; }
         if (str_eq(w, S("min"))) { if (!dg_parse_num(rest, &vmin)) return diag_fail(err_off, msg, lo, "bad min"); continue; }
@@ -85,7 +83,7 @@ DIAG_FN(radar_render) {
             Curve c = {};
             id_label(&rest, &c.id, &c.label);
             /* the label may be a bare multi-word name: everything up to '{' */
-            const char *br = memchr(line.p, '{', line.n);
+            const char *br = memchr(rest.p, '{', rest.n); /* after the label: a '{' inside it is text */
             if (!br || line.p[line.n - 1] != '}') return diag_fail(err_off, msg, lo, "expected {values}");
             if (c.label.p == c.id.p) c.id = c.label = str_trim((Str){.p = w.p + w.n, .n = (size_t)(br - w.p) - w.n});
             if (!c.id.n) return diag_fail(err_off, msg, lo, "curve needs a name");
@@ -131,6 +129,19 @@ DIAG_FN(radar_render) {
     double cy = (title.n ? 40 : 10) + 300, lgw = 0;
     if (legend) for (size_t c = 0; c < cv.n; c++) lgw = fmax(lgw, text_width(cv.v[c].label, LF) + 30);
     BBox bb = {0, 0, 700 + lgw, cy + 310};
+    for (size_t k = 0; k < na; k++) { /* axis labels sit outside the graticule: grow to fit them */
+        double c = cos(axis_angle(k, na)), s = sin(axis_angle(k, na));
+        const char *anc = fabs(c) < 0.1 ? "middle" : c > 0 ? "start" : "end";
+        BBox t = dg_tbox(ax.v[k].label, AF, AF * 1.5, CX + R * 1.05 * c + (fabs(c) < 0.1 ? 0 : c > 0 ? 4 : -4),
+                         cy + R * 1.05 * s + s * 6, false, anc, TB_MIDDLE);
+        bb_add(&bb, t.x0, t.y0, t.x1, t.y1);
+    }
+    if (legend)
+        for (size_t c = 0; c < cv.n; c++) {
+            BBox t = dg_tbox(cv.v[c].label, LF, LF * 1.5, CX + R + 68, cy - R + 20 * (double)c, false, "start", TB_MIDDLE);
+            bb_add(&bb, t.x0, t.y0, t.x1, t.y1);
+        }
+    if (title.n) { BBox t = dg_tbox(title, 16, 24, CX, 22, false, "middle", TB_MIDDLE); bb_add(&bb, t.x0, t.y0, t.x1, t.y1); }
     if (!buf_reserve(out, 2048 + na * 300 + cv.n * (na * 60 + 300))) return MMD_ERR_NOMEM;
     char css[512];
     int cn = snprintf(css, sizeof css,
@@ -161,7 +172,7 @@ DIAG_FN(radar_render) {
     double *P = ANEW(a, double, 2 * na);
     if (!P) return MMD_ERR_NOMEM;
     for (size_t c = 0; c < cv.n; c++) {
-        const char *col = dcfg_pal("cScale", c % countof(COL), COL[c % countof(COL)]);
+        const char *col = dcfg_pal("cScale", c % countof(DCFG_CSCALE), DCFG_CSCALE[c % countof(DCFG_CSCALE)]);
         for (size_t k = 0; k < na; k++) {
             double v = vals.v[cv.v[c].v0 + k], r = R * fmin(fmax((v - vmin) / (vmax - vmin), 0), 1);
             P[2 * k] = CX + r * cos(axis_angle(k, na)), P[2 * k + 1] = cy + r * sin(axis_angle(k, na));
@@ -181,7 +192,7 @@ DIAG_FN(radar_render) {
     }
     if (legend)
         for (size_t c = 0; c < cv.n; c++) {
-            const char *col = dcfg_pal("cScale", c % countof(COL), COL[c % countof(COL)]);
+            const char *col = dcfg_pal("cScale", c % countof(DCFG_CSCALE), DCFG_CSCALE[c % countof(DCFG_CSCALE)]);
             double y = cy - R + 20 * (double)c;
             buf_lit(out, "<rect class=\"lb\" x=\""); buf_num(out, CX + R + 50); buf_lit(out, "\" y=\""); buf_num(out, y - 6);
             buf_lit(out, "\" width=\"12\" height=\"12\" fill=\""); buf_cstr(out, col);

@@ -11,6 +11,7 @@
 #include "diagrams.h"
 #include "icons.h"
 #include "text.h"
+#include "utf8.h"
 
 typedef struct TNode {
     Str name, cls, icon, desc;
@@ -24,13 +25,12 @@ typedef struct TNode {
 constexpr char FOLDER[] = "M10.59 4.59A2 2 0 0 0 9.17 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.17z";
 constexpr char FILEP[] = "M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8.83a2 2 0 0 0-.59-1.42l-4.82-4.82A2 2 0 0 0 13.17 2H6Zm7.5 1.9l4.6 4.6h-3.6a1 1 0 0 1-1-1V3.9Z";
 
-/* UTF-8 box-drawing chars used by the preprocessor: ─━│┃└┗├┣ (all E2 94 xx) */
+/* UTF-8 box-drawing chars used by the preprocessor: ─━│┃└┗├┣ (all U+25xx) */
 static int box_kind(size_t left, const char *p) { /* 1 branch, 2 dash, 3 vertical, 0 none */
-    if (left < 3 || (unsigned char)p[0] != 0xE2 || (unsigned char)p[1] != 0x94) return 0;
-    switch ((unsigned char)p[2]) {
-    case 0x94: case 0x97: case 0x9c: case 0xa3: return 1;
-    case 0x80: case 0x81: return 2;
-    case 0x82: case 0x83: return 3;
+    switch (utf8_decode(left, (const uint8_t *)p, 0)) {
+    case 0x2514: case 0x2517: case 0x251C: case 0x2523: return 1;
+    case 0x2500: case 0x2501: return 2;
+    case 0x2502: case 0x2503: return 3;
     default: return 0;
     }
 }
@@ -55,8 +55,8 @@ DIAG_FN(treeview_render) {
                 if (k == 1 && !segw && col > 0) segw = col;
                 if (k == 1) break;
                 col += src[p] == '\t' ? 4 : 1;
-                p += k ? 3 : ((unsigned char)src[p] >= 0xC0 ? 1 : 1);
-                while (p < n && ((unsigned char)src[p] & 0xC0) == 0x80) p++;
+                if (k) p += 3;
+                else { bool valid; p += utf8_step(n, (const uint8_t *)src, p, &valid); }
             }
         }
         if (!segw) segw = 4;
@@ -97,7 +97,6 @@ DIAG_FN(treeview_render) {
                 if (p >= e) continue; /* decoration only */
                 body = str_trim((Str){.p = src + p, .n = e - p});
             } else if (onlydec) continue;
-            else if (ls != lo && !boxm) level = 0;
             else level = 0;
         } else level = (int)dg_indent(&it, lo);
         /* body: name [:::cls] [icon(x)] [## desc] */

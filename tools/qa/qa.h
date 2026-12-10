@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../../src/utf8.h" /* tools get no -Isrc */
 
 [[noreturn, gnu::format(printf, 1, 2)]] void qa_die(const char *fmt, ...); /* "prog: message", exit 2 */
 [[nodiscard, gnu::returns_nonnull]] void *qa_alloc(size_t size);            /* zeroed */
@@ -27,6 +28,14 @@ static inline void qa_puts(qa_buf b[static 1], const char *s) { qa_put(b, strlen
 void qa_put_xml(qa_buf b[static 1], const char *s);
 /* FNV-1a: tells two outputs apart, nothing more */
 uint64_t qa_hash(size_t n, const char s[n]);
+bool qa_ends_with(const char *s, const char *end);
+/* s with each `from` replaced by `to`; malloc'd */
+char *qa_replace(const char *s, const char *from, const char *to);
+/* Python's repr() of a str, as far as these texts hold: controls and non-printing code points
+ * escaped, other non-ASCII as is; invalid bytes pass through untouched */
+void qa_put_repr(qa_buf b[static 1], const char *s);
+/* a whole decimal number, or qa_die */
+long qa_number(const char *s);
 
 typedef struct qa_strs { char **v; size_t n, cap; } qa_strs; /* v[n] is nullptr once anything was pushed */
 void qa_push(qa_strs s[static 1], char *x);
@@ -49,6 +58,10 @@ void qa_at_root(int argc, char *argv[]);
 /* A path the user gave for something to create, as they meant it: relative to where the program was
  * started. malloc'd. */
 [[nodiscard]] char *qa_from_cwd(const char *path);
+/* A comma-decimal locale's name (de_DE.UTF-8 and friends): the first installed, else one compiled
+ * with localedef for the run (removed at exit); nullptr when neither works. Leaves LC_ALL in "C":
+ * the caller sets the locale it wants. */
+const char *qa_comma_locale(void);
 
 /* ---- children ---- */
 typedef struct qa_cmd {
@@ -56,6 +69,7 @@ typedef struct qa_cmd {
     const char *in;          /* stdin, in_len bytes; nullptr: /dev/null */
     size_t in_len;
     unsigned timeout;        /* seconds, 0 = none; SIGALRM ends the child when they are over */
+    size_t as_limit;       /* RLIMIT_AS bytes for the child, 0 = none (not for ASan binaries: their shadow spans terabytes) */
 } qa_cmd;
 typedef struct qa_res {
     int code;                /* exit status, or minus the signal that ended it */

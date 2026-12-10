@@ -106,6 +106,7 @@ typedef struct Lay {
     double *lsum, *lval; /* per-cluster scratch for compound ordering (S+1) */
     uint32_t *lcnt;
     int32_t *plist;
+    double *pavv, *pavw; size_t *pave; /* PAV block scratch, sized S+1 */
     size_t S;
     struct BcItem *items;
     uint32_t *bstart, *bcur, *bstk;
@@ -152,7 +153,7 @@ static uint64_t cross_all(const Lay L[static 1], uint32_t *buf, uint32_t *fen) {
     return c;
 }
 
-typedef struct BcItem { double bc; int32_t id; uint32_t i; } BcItem;
+typedef struct BcItem { double bc; int32_t id; } BcItem;
 static inline bool bc_lt(BcItem a, BcItem b) { return a.bc < b.bc || (a.bc == b.bc && a.id < b.id); }
 static void bc_sort(size_t n, BcItem a[restrict static n], BcItem tmp[restrict static n]) {
     if (n <= 24) {
@@ -213,7 +214,7 @@ static void sweep_layer(Lay L[static 1], size_t r, bool down, bool self, BcItem 
         BcItem *it = bcbuf, *tb = it + n;
         for (size_t i = 0; i < n; i++) {
             int32_t v = L->lay[a + i];
-            it[i] = (BcItem){.bc = L->bc[v], .id = v, .i = (uint32_t)i};
+            it[i] = (BcItem){.bc = L->bc[v], .id = v};
         }
         bc_sort(n, it, tb);
         for (size_t i = 0; i < n; i++) {
@@ -254,12 +255,11 @@ static void sweep_layer(Lay L[static 1], size_t r, bool down, bool self, BcItem 
     for (size_t g0 = 0; g0 < np;) { /* PAV per sibling group */
         size_t g1 = g0 + 1;
         while (g1 < np && L->g->sparent[L->plist[g1]] == L->g->sparent[L->plist[g0]]) g1++;
-        /* blocks stored in-place: lsum reused as block value, lcnt as block weight */
+        /* blocks in the Lay PAV scratch (sized to the largest possible sibling group) */
         size_t nb = 0;
         int32_t *pl = L->plist + g0;
-        double bv[64]; double bw[64]; size_t be[64];
+        double *bv = L->pavv, *bw = L->pavw; size_t *be = L->pave;
         for (size_t i = 0; i < g1 - g0; i++) {
-            if (nb == countof(bv)) break;
             bv[nb] = L->lval[pl[i]], bw[nb] = 1, be[nb] = i + 1, nb++;
             while (nb > 1 && bv[nb - 2] >= bv[nb - 1]) {
                 bv[nb - 2] = (bv[nb - 2] * bw[nb - 2] + bv[nb - 1] * bw[nb - 1]) / (bw[nb - 2] + bw[nb - 1]);
@@ -352,7 +352,7 @@ static uint64_t transpose(Lay L[static 1], int64_t budget[static 1], uint8_t dir
                     ch = true;
                 }
             }
-            dirty[r + 1] = (uint8_t)(ch ? 2 : (dirty[r + 1] == 2 ? 1 : 0));
+            dirty[r + 1] = (uint8_t)(ch ? 2 : 0);
             improved |= ch;
         }
         if (!improved) break;
@@ -439,8 +439,9 @@ typedef struct BKWork {
 } BKWork;
 
 /* vertical alignment + horizontal compaction for one of the 4 variants */
-/* sepv[i]: separation between lay[i-1] and lay[i] (symmetric, so shared by all 4 passes) */
-static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool left, BKWork W[static 1],
+/* sepv[i]: sep(lay[i-1], lay[i]) for layer-adjacent i (sep adds rpad[left] only, so not symmetric);
+ * right-to-left passes index it mirrored. */
+static void bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool left, BKWork W[static 1],
                     const double *sepv, double *out) {
     size_t V = L->V, R = L->R;
     /* build pass layer order */
@@ -531,7 +532,6 @@ static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool
         if (mn != INFINITY && mn > W->xs[u]) W->xs[u] = mn;
     }
     for (size_t v = 0; v < V; v++) out[v] = left ? W->xs[W->root[v]] : -W->xs[W->root[v]];
-    return qt > 0 || V == 0;
 }
 
 [[nodiscard]] static bool bk(Lay L[static 1]) {
@@ -616,13 +616,14 @@ static bool bk_pass(Lay L[static 1], const PairSet conf[static 1], bool up, bool
     if (!sepv) return false;
     for (size_t r = 0; r < R; r++)
         for (size_t i = L->loff[r] + 1; i < L->loff[r + 1]; i++) sepv[i] = sep(L, L->lay[i - 1], L->lay[i]);
-    for (size_t k = 0; k < countof(xss); k++) { (void)bk_pass(L, &conf, k < 2, (k & 1u) == 0, &W, sepv, xss[k]); PMARK("bk-pass"); }
+    for (size_t k = 0; k < countof(xss); k++) { bk_pass(L, &conf, k < 2, (k & 1u) == 0, &W, sepv, xss[k]); PMARK("bk-pass"); }
     /* align to the narrowest layout */
     double mins[4], maxs[4], best = INFINITY;
     unsigned bi = 0;
     for (unsigned k = 0; k < 4; k++) {
         double mn = INFINITY, mx = -INFINITY;
         for (size_t v = 0; v < V; v++) {
+            if (L->rank[v] < 0) continue; /* hidden: x=0 phantom would skew the alignment box */
             double l = xss[k][v] - L->w[v] / 2, r = xss[k][v] + L->w[v] / 2;
             if (l < mn) mn = l;
             if (r > mx) mx = r;
@@ -715,6 +716,12 @@ constexpr size_t DAGRE_ORDER_MAX_S = 1024;
 constexpr size_t ORDER_ONE_SWEEP_MAX = 4096;
 constexpr size_t ACYC_GREEDY_REV_DIV = 20; /* DFS reverses >= 5% of nodes' worth of edges */
 
+/* dagre-faithful ranking/order apply (also gates self-loop expansion, which mimics dagre's) */
+static bool dagre_mode(const Graph g[static 1]) {
+    return g->order_mode != MMD_ORDER_FAST && g->ns <= DAGRE_ORDER_MAX_S &&
+           (g->order_mode == MMD_ORDER_DAGRE || g->nn <= DAGRE_RANK_MAX_N);
+}
+
 /* JS array-index value of an id (graphlib keys enumerate these first, ascending), or -1 */
 static int64_t js_ikey(Str s) {
     if (!s.n || s.n > 10 || (s.n > 1 && s.p[0] == '0')) return -1;
@@ -747,6 +754,29 @@ static void succ_del(SuccSim s[static 1], int32_t u, int32_t w) {
     for (int32_t i = s->head[u]; i >= 0; i = s->r[i].next)
         if (s->r[i].tgt == w && s->r[i].cnt) { s->r[i].cnt--; return; }
 }
+/* post-order of the cluster forest (children/roots in ascending index) into post[S]; child lists built once */
+[[nodiscard]] static bool cluster_postorder(Arena A[static 1], const Graph g[static 1], size_t S, uint32_t post[static S], size_t np[static 1]) {
+    *np = 0;
+    if (!S) return true;
+    int32_t *head = ANEW(A, int32_t, S + 1), *sib = ANEW(A, int32_t, S);
+    uint32_t *stk = ANEW(A, uint32_t, S + 1);
+    if (!head || !sib || !stk) return false;
+    for (size_t c = 0; c <= S; c++) head[c] = NONE;
+    for (size_t c = S; c-- > 0;) { /* prepend in decreasing index: lists end up ascending */
+        size_t p = g->sparent[c] == NONE ? S : (size_t)g->sparent[c];
+        sib[c] = head[p], head[p] = (int32_t)c;
+    }
+    size_t sp = 0, n = 0;
+    for (int32_t c = head[S]; c != NONE; c = sib[c]) stk[sp++] = (uint32_t)c;
+    while (sp) {
+        uint32_t c = stk[--sp];
+        post[n++] = c; /* preorder with children pushed in ascending order; reversed below */
+        for (int32_t d = head[c]; d != NONE; d = sib[d]) stk[sp++] = (uint32_t)d;
+    }
+    for (size_t i = 0; i < n / 2; i++) { uint32_t t = post[i]; post[i] = post[n - 1 - i], post[n - 1 - i] = t; }
+    *np = n;
+    return true;
+}
 
 /* dagre (mermaid) order step on our ranks: reconstruct dagre's node order, dummy parents
  * (parentDummyChains) and successor order, then run the faithful order() port. */
@@ -763,10 +793,10 @@ static mmd_status dagre_prep_order(Lay L[static 1], const Graph g[static 1], siz
     int64_t *ikey = ANEW(A, int64_t, NS + 1);
     int32_t *par = ANEW(A, int32_t, NS + 1);
     uint32_t *nord = ANEW(A, uint32_t, NS + 1), *eseq = ANEW(A, uint32_t, E + 1);
-    uint32_t *doff = ANEW(A, uint32_t, V + 2), *kid = ANEW(A, uint32_t, S + 1), *stk = ANEW(A, uint32_t, S + 1);
+    uint32_t *doff = ANEW(A, uint32_t, V + 2);
     int32_t *path = ANEW(A, int32_t, 2 * S + 4);
     uint8_t *inseq = ANEW(A, uint8_t, E + 1);
-    if (!ikey || !par || !nord || !eseq || !doff || !kid || !stk || !path || !inseq) return MMD_ERR_NOMEM;
+    if (!ikey || !par || !nord || !eseq || !doff || !path || !inseq) return MMD_ERR_NOMEM;
     for (size_t x = 0; x < NS; x++) ikey[x] = -1, par[x] = NONE;
     for (size_t v = 0; v < N; v++) ikey[v] = js_ikey(g->nid[v]), par[v] = g->nparent[v];
     for (size_t c = 0; c < S; c++) ikey[V + c] = js_ikey(g->sid[c]), par[V + c] = g->sparent[c];
@@ -786,21 +816,9 @@ static mmd_status dagre_prep_order(Lay L[static 1], const Graph g[static 1], siz
     if (!done) return MMD_ERR_NOMEM;
     memset(done, 0, S + 1);
     if (g->cluster_order == CLUSTERS_FIRST) {
-        /* iterative post-order over the cluster forest with children in ascending index */
-        uint32_t *post = kid; /* reuse */
+        uint32_t *post = ANEW(A, uint32_t, S + 1);
         size_t np = 0;
-        for (size_t r = 0; r < S; r++) {
-            if (g->sparent[r] != NONE) continue;
-            size_t sp = 0;
-            stk[sp++] = (uint32_t)r;
-            while (sp) {
-                uint32_t c = stk[sp - 1];
-                size_t nxt = S;
-                for (size_t k = 0; k < S; k++) if (g->sparent[k] == (int32_t)c && !done[k]) { nxt = k; break; }
-                if (nxt < S) { stk[sp++] = (uint32_t)nxt; continue; }
-                done[c] = 1, post[np++] = c, sp--;
-            }
-        }
+        if (!post || !cluster_postorder(A, g, S, post, &np)) return MMD_ERR_NOMEM;
         for (size_t i = np; i-- > 0;) nord[nn++] = (uint32_t)V + post[i];
     }
     for (size_t v = 0; v < N; v++) {
@@ -940,7 +958,7 @@ static mmd_status dagre_rank_graph(Arena A[static 1], const Graph g[static 1], s
                !(g->nflags[et[e]] & NF_HIDDEN))
     int64_t *ikey = ANEW(A, int64_t, N + S + 1);
     uint32_t *ins = ANEW(A, uint32_t, N + S + 1), *real = ANEW(A, uint32_t, N + 1);
-    uint32_t *koff = ANEW(A, uint32_t, S + 3), *kid = ANEW(A, uint32_t, N + S + 1), *stk = ANEW(A, uint32_t, S + 1);
+    uint32_t *koff = ANEW(A, uint32_t, S + 3), *kid = ANEW(A, uint32_t, N + S + 1);
     uint8_t *done = ANEW(A, uint8_t, S + 1), *inseq = ANEW(A, uint8_t, E + 1), *lab = ANEW(A, uint8_t, E + 1);
     int32_t *lr = ANEW(A, int32_t, E + 1);
     uint32_t *emap = ANEW(A, uint32_t, E + 1);
@@ -948,7 +966,7 @@ static mmd_status dagre_rank_graph(Arena A[static 1], const Graph g[static 1], s
     for (size_t e = 0; e < E; e++) elrank[e] = -1;
     int32_t *eu = ANEW(A, int32_t, E + 1), *ev = ANEW(A, int32_t, E + 1), *ml = ANEW(A, int32_t, E + 1);
     *ctop = ANEW(A, int32_t, S + 1), *cbot = ANEW(A, int32_t, S + 1), *corder = ANEW(A, int32_t, S + 1);
-    if (!ikey || !ins || !real || !koff || !kid || !stk || !done || !inseq || !lab || !eu || !ev || !ml || !*ctop ||
+    if (!ikey || !ins || !real || !koff || !kid || !done || !inseq || !lab || !eu || !ev || !ml || !*ctop ||
         !*cbot || !*corder)
         return MMD_ERR_NOMEM;
     for (size_t v = 0; v < N; v++) ikey[v] = js_ikey(g->nid[v]), ins[v] = (uint32_t)(S + v);
@@ -964,37 +982,21 @@ static mmd_status dagre_rank_graph(Arena A[static 1], const Graph g[static 1], s
         }
         for (size_t c = 0; c < S; c++) if (!done[c]) ins[N + c] = (uint32_t)q++;
     } else { /* clusters are inserted in reverse closing (post-order) order */
+        uint32_t *post = ANEW(A, uint32_t, S + 1);
         size_t np = 0, nq = 0;
-        memset(done, 0, S + 1);
-        uint32_t *post = real;
-        for (size_t r = 0; r < S; r++) {
-            if (g->sparent[r] != NONE) continue;
-            size_t sp = 0;
-            stk[sp++] = (uint32_t)r;
-            while (sp) {
-                uint32_t c = stk[sp - 1];
-                size_t nxt = S;
-                for (size_t k = 0; k < S; k++) if (g->sparent[k] == (int32_t)c && !done[k]) { nxt = k; break; }
-                if (nxt < S) { stk[sp++] = (uint32_t)nxt; continue; }
-                done[c] = 1, post[np++] = c, sp--;
-            }
-        }
+        if (!post || !cluster_postorder(A, g, S, post, &np)) return MMD_ERR_NOMEM;
         for (size_t i = np; i-- > 0;) ins[N + post[i]] = (uint32_t)nq++;
     }
     /* items ordered by g.nodes(): integer keys ascending first, then insertion */
     size_t NI = N + S, ni = 0;
     uint32_t *items = ANEW(A, uint32_t, NI + 1), *tmp = ANEW(A, uint32_t, NI + 1);
     if (!items || !tmp) return MMD_ERR_NOMEM;
+    memset(items, 0xff, NI * sizeof *items); /* ins[] is a permutation: place directly, then compact hidden gaps */
     for (size_t x = 0; x < NI; x++) {
         if (x < N && (g->nflags[x] & NF_HIDDEN)) continue;
-        items[ni++] = (uint32_t)x;
+        items[ins[x]] = (uint32_t)x;
     }
-    for (size_t i = 1; i < ni; i++) { /* insertion order */
-        uint32_t x = items[i];
-        size_t j = i;
-        while (j > 0 && ins[items[j - 1]] > ins[x]) { items[j] = items[j - 1]; j--; }
-        items[j] = x;
-    }
+    for (size_t i = 0; i < NI; i++) if (items[i] != UINT32_MAX) items[ni++] = items[i];
     {
         size_t a = 0;
         for (size_t i = 0; i < ni; i++) if (ikey[items[i]] >= 0) tmp[a++] = items[i];
@@ -1168,8 +1170,7 @@ static mmd_status layout_core(Graph g[static 1]) {
     }
 #endif
     /* dagre-faithful path (makeSpaceForEdgeLabels always doubles minlen, nesting-graph ranking, dagre order) */
-    const bool drank = g->order_mode != MMD_ORDER_FAST && S <= DAGRE_ORDER_MAX_S &&
-                       (g->order_mode == MMD_ORDER_DAGRE || N <= DAGRE_RANK_MAX_N);
+    const bool drank = dagre_mode(g);
     for (size_t e = 0; e < E; e++) mlen[e] = g->elen[e] * (has_labels || drank ? 2 : 1);
     double ranksep = has_labels || drank ? g->rank_sep / 2 : g->rank_sep;
 
@@ -1194,7 +1195,8 @@ static mmd_status layout_core(Graph g[static 1]) {
     {
         uint8_t *valid = ANEW(A, uint8_t, E + 1), *hid = ANEW(A, uint8_t, N + 1);
         if (!valid || !hid) return MMD_ERR_NOMEM;
-        for (size_t e = 0; e < E; e++) valid[e] = EVALID(e);
+        for (size_t e = 0; e < E; e++) /* valid: no edge touching a hidden node (nsimplex precondition) */
+            valid[e] = EVALID(e) && !(g->nflags[ef[e]] & NF_HIDDEN) && !(g->nflags[et[e]] & NF_HIDDEN);
         for (size_t v = 0; v < N; v++) hid[v] = (g->nflags[v] & NF_HIDDEN) ? 1 : 0;
         /* dagre default (mermaid): DFS feedback arc set in node/edge insertion order */
         memset(state, 0, N * sizeof *state);
@@ -1255,7 +1257,7 @@ static mmd_status layout_core(Graph g[static 1]) {
         uint8_t *valid = ANEW(A, uint8_t, E + 1), *hid = ANEW(A, uint8_t, N + 1);
         if (!eu || !ev || !valid || !hid) return MMD_ERR_NOMEM;
         for (size_t e = 0; e < E; e++) {
-            valid[e] = EVALID(e);
+            valid[e] = EVALID(e) && !(g->nflags[ef[e]] & NF_HIDDEN) && !(g->nflags[et[e]] & NF_HIDDEN);
             eu[e] = valid[e] ? EU(e) : 0;
             ev[e] = valid[e] ? EV(e) : 0;
         }
@@ -1325,9 +1327,8 @@ static mmd_status layout_core(Graph g[static 1]) {
     L.lay = ANEW(A, int32_t, V); L.loff = ANEW(A, uint32_t, L.R + 2); L.dummy = ANEW(A, uint8_t, V);
     L.w = ANEW(A, double, V); L.h = ANEW(A, double, V); L.x = ANEW(A, double, V); L.bc = ANEW(A, double, V);
     L.poff = ANEW(A, uint32_t, V + 2); L.soff = ANEW(A, uint32_t, V + 2);
-    int32_t *dedge = ANEW(A, int32_t, D + 1);
     if (!L.rank || !L.cl || !L.pos || !L.lay || !L.loff || !L.dummy || !L.w || !L.h || !L.x || !L.bc ||
-        !L.poff || !L.soff || !dedge)
+        !L.poff || !L.soff)
         return MMD_ERR_NOMEM;
     for (size_t v = 0; v < N; v++) {
         bool hid = g->nflags[v] & NF_HIDDEN;
@@ -1342,8 +1343,8 @@ static mmd_status layout_core(Graph g[static 1]) {
     if (!horiz) {
         unsigned *nl = nullptr;
         for (size_t e = 0; e < E; e++) {
-            int32_t a = g->efrom[e];
-            if (a == NONE || a != g->eto[e] || g->estroke[e] == ST_INVISIBLE) continue;
+            int32_t a = ef[e];
+            if (a == NONE || a != et[e] || g->estroke[e] == ST_INVISIBLE) continue;
             if (!L.rpad) {
                 L.rpad = ANEW(A, double, V);
                 nl = ANEW(A, unsigned, N);
@@ -1366,7 +1367,6 @@ static mmd_status layout_core(Graph g[static 1]) {
             L.rank[d] = rank[u] + k;
             L.cl[d] = lca;
             L.dummy[d] = 1;
-            dedge[d - N] = (int32_t)e;
             bool lab = has_labels && g->elw[e] > 0 && k == LABK(e, span);
             L.w[d] = lab ? (horiz ? g->elh[e] : g->elw[e]) : 0;
             L.h[d] = lab ? (horiz ? g->elw[e] : g->elh[e]) : 0;
@@ -1483,10 +1483,10 @@ static mmd_status layout_core(Graph g[static 1]) {
      * declaration order (flowDb pushes subgraphs reversed), then its direct members. Seed every layer with
      * that hierarchy order (stable on the DFS order within a cluster); sweeps then move by barycenters. */
     if (S && !use_dagre) {
-        uint32_t *post = ANEW(A, uint32_t, S + 1), *cst = ANEW(A, uint32_t, S + 1), *kc = ANEW(A, uint32_t, 2 * S + 3);
-        int32_t *kid = ANEW(A, int32_t, S + 1), *sib = ANEW(A, int32_t, S + 1), *tmpl = ANEW(A, int32_t, placed + 1);
+        uint32_t *post = ANEW(A, uint32_t, S + 1), *cst = ANEW(A, uint32_t, S + 1);
+        int32_t *kid = ANEW(A, int32_t, S + 1), *sib = ANEW(A, int32_t, S + 1);
         uint8_t *done = ANEW(A, uint8_t, S + 1);
-        if (!post || !cst || !kc || !kid || !sib || !tmpl || !done) return MMD_ERR_NOMEM;
+        if (!post || !cst || !kid || !sib || !done) return MMD_ERR_NOMEM;
         int32_t rootk = NONE;
         for (size_t c = 0; c < S; c++) kid[c] = NONE;
         for (size_t c = 0; c < S; c++) { /* prepend in increasing index -> lists end up in decreasing order */
@@ -1511,7 +1511,6 @@ static mmd_status layout_core(Graph g[static 1]) {
             }
         }
         const uint32_t KMAX = 2 * (uint32_t)S + 2;
-        memset(kc, 0, (KMAX + 1) * sizeof *kc);
 #define HKEY(v) (L.cl[v] == NONE ? KMAX - 1 : post[L.cl[v]])
         for (size_t r = 0; r < R; r++) {
             size_t a0 = L.loff[r], n0 = L.loff[r + 1] - a0;
@@ -1541,10 +1540,11 @@ static mmd_status layout_core(Graph g[static 1]) {
     if (!bcbuf || !cbuf || !fen || !csum || !ccnt || !best) return MMD_ERR_NOMEM;
     L.lsum = ANEW(A, double, S + 1), L.lval = ANEW(A, double, S + 1);
     L.lcnt = ANEW(A, uint32_t, S + 1), L.plist = ANEW(A, int32_t, S + 1);
+    L.pavv = ANEW(A, double, S + 1), L.pavw = ANEW(A, double, S + 1), L.pave = ANEW(A, size_t, S + 1);
     L.S = S;
     L.items = ANEW(A, BcItem, 2 * (maxw + S + 1));
     L.bstart = ANEW(A, uint32_t, S + 2), L.bcur = ANEW(A, uint32_t, S + 2), L.bstk = ANEW(A, uint32_t, S + 2);
-    if (!L.lsum || !L.lval || !L.lcnt || !L.plist || !L.items || !L.bstart || !L.bcur || !L.bstk) return MMD_ERR_NOMEM;
+    if (!L.lsum || !L.lval || !L.lcnt || !L.plist || !L.pavv || !L.pavw || !L.pave || !L.items || !L.bstart || !L.bcur || !L.bstk) return MMD_ERR_NOMEM;
     memset(L.lsum, 0, (S + 1) * sizeof *L.lsum);
     memset(L.lcnt, 0, (S + 1) * sizeof *L.lcnt);
     memset(csum, 0, (S + 1) * sizeof *csum);
@@ -1764,13 +1764,20 @@ static mmd_status layout_core(Graph g[static 1]) {
         g->elx[e] = g->ely[e] = 0;
         int32_t a = ef[e], b = et[e];
         if (a == NONE || b == NONE) continue;
-        if (a == b) { /* self loop: drawn by the SVG writer; labels right of the outermost loop, stacked */
+        if (a == b) { /* effective self loop (ef/et after esub): count those so this edge always counts */
             unsigned k = 0, nloop = 0;
             for (size_t o = 0; o < E; o++)
-                if (g->efrom[o] == a && g->eto[o] == a) { if (o < e) k++; nloop++; }
+                if (ef[o] == a && et[o] == a) { if (o < e) k++; nloop++; }
             double lh = g->elh[e] + 4;
             g->elx[e] = g->nx[a] + g->nw[a] / 2 + SELFLOOP_BULGE * selfloop_r(nloop - 1) + SELFLOOP_GAP + g->elw[e] / 2;
             g->ely[e] = g->ny[a] + ((double)k - (double)(nloop - 1) / 2) * lh;
+            if (g->efrom[e] != g->eto[e]) { /* only effective: original endpoints differ, writer needs points */
+                double x = g->nx[a] + g->nw[a] / 2, y = g->ny[a], q = g->nh[a] / 4;
+                double r = SELFLOOP_BULGE * selfloop_r(k), u = SELFLOOP_BULGE * selfloop_u(k);
+                double P[8] = {x, y - q, x + r, y - q - u, x + r, y + q + u, x, y + q};
+                for (unsigned i = 0; i < 8; i++) if (!VEC_PUSH(A, &g->pts, P[i])) return MMD_ERR_NOMEM;
+                g->eptn[e] = 4;
+            }
             continue;
         }
         int32_t span = rank[EV(e)] - rank[EU(e)];
@@ -1983,6 +1990,7 @@ static mmd_status layout_rec(Graph g[static 1], unsigned depth) {
         d->sstyle[i] = g->sstyle[s]; d->sdir[i] = g->sdir[s]; d->sflags[i] = g->sflags[s];
         d->sparent[i] = p == NONE || cand[p] == p ? NONE : smap[p];
     }
+    for (size_t k = 0; k <= K; k++) if (!graph_sg_reindex(&G[k])) return MMD_ERR_NOMEM; /* sid[] filled above without indexing */
     for (size_t e = 0; e < E; e++) {
         if (eown[e] == NONE) continue;
         Graph *d = &G[eown[e]];
@@ -2708,8 +2716,8 @@ static bool slide_on_curve(Graph g[static 1], const size_t *L, size_t nl, size_t
             g->elx[e] = x, g->ely[e] = y;
             bool ok = true;
             for (size_t k = 0; k < nl && ok; k++) if (L[k] != e && lab_overlap(g, e, L[k])) ok = false;
-            for (size_t v = 0; v < g->nn && ok; v++) /* nor on a node */
-                if (fabs(x - g->nx[v]) * 2 < g->nw[v] + g->elw[e] && fabs(y - g->ny[v]) * 2 < g->nh[v] + g->elh[e]) ok = false;
+            for (size_t v = 0; v < g->nn && ok; v++) /* nor on a (visible) node */
+                if (fabs(x - g->nx[v]) * 2 < g->nw[v] + g->elw[e] && fabs(y - g->ny[v]) * 2 < g->nh[v] + g->elh[e] && !(g->nflags[v] & NF_HIDDEN)) ok = false;
             if (ok) bd = d, bx = x, by = y;
         }
     }
@@ -2905,10 +2913,6 @@ typedef struct LoopSave {
     int32_t *nparent;
 } LoopSave;
 
-static bool loop_dagre(const Graph g[static 1]) {
-    return g->order_mode != MMD_ORDER_FAST && g->ns <= DAGRE_ORDER_MAX_S &&
-           (g->order_mode == MMD_ORDER_DAGRE || g->nn <= DAGRE_RANK_MAX_N);
-}
 
 static bool is_loop(const Graph g[static 1], size_t e) {
     int32_t a = g->efrom[e];
@@ -2918,7 +2922,7 @@ static bool is_loop(const Graph g[static 1], size_t e) {
 #define LGROW(T, f, n) do { T *t_ = ANEW(A, T, (n) + 1); if (!t_) return MMD_ERR_NOMEM; memcpy(t_, sv->f, N * sizeof *t_); g->f = t_; } while (0)
 static mmd_status loops_expand(Graph g[static 1], LoopSave sv[static 1]) {
     *sv = (LoopSave){};
-    if (!loop_dagre(g)) return MMD_OK;
+    if (!dagre_mode(g)) return MMD_OK;
     size_t K = 0, N = g->nn, E = g->ne;
     for (size_t e = 0; e < E; e++) K += is_loop(g, e);
     if (!K) return MMD_OK;
@@ -2994,6 +2998,9 @@ static mmd_status loops_collapse(Graph g[static 1], const LoopSave sv[static 1])
     double *lx = ANEW(A, double, E + 1), *ly = ANEW(A, double, E + 1), *lw = ANEW(A, double, E + 1), *lh = ANEW(A, double, E + 1);
     uint8_t *efl = ANEW(A, uint8_t, E + 1);
     if (!po || !pn || !lx || !ly || !lw || !lh || !efl) return MMD_ERR_NOMEM;
+    unsigned *ord = ANEW(A, unsigned, 4 * sv->N + 4); /* per-node/side loop counter */
+    if (!ord) return MMD_ERR_NOMEM;
+    memset(ord, 0, (4 * sv->N + 4) * sizeof *ord);
     bool horiz = g->dir == DIR_LR || g->dir == DIR_RL;
     for (size_t e = 0; e < E; e++) {
         size_t k = (size_t)sv->map[e];
@@ -3004,6 +3011,7 @@ static mmd_status loops_collapse(Graph g[static 1], const LoopSave sv[static 1])
         if (!loop) {
             po[e] = g->eptoff[k], pn[e] = g->eptn[k];
             lx[e] = g->elx[k], ly[e] = g->ely[k], lw[e] = g->elw[k], lh[e] = g->elh[k];
+            if (sv->elabel && g->elabel) sv->elabel[e] = g->elabel[k]; /* keep measure()'s wrapped label */
             continue;
         }
         int32_t h1 = g->eto[k], h2 = g->eto[k + 1];
@@ -3018,10 +3026,14 @@ static mmd_status loops_collapse(Graph g[static 1], const LoopSave sv[static 1])
         if (!horiz && side < 2) side = dx >= 0 ? 3 : 2;
         else if (horiz && side >= 2) side = dy >= 0 ? 1 : 0;
         double labw = g->elw[k + 1], labh = g->elh[k + 1];
+        if (sv->elabel && g->elabel) sv->elabel[e] = g->elabel[k + 1]; /* label lives on the middle segment */
         double maxspan = fmax(36, fmin(100, g->nw[a] * 0.8));
         double span = fmin(fmax(fmax(labw, g->nw[a] * 0.35), 36), maxspan);
         if (side >= 2) span = fmax(fmin(span, g->nh[a] - 16), fmin(g->nh[a] * 0.6, 20)); /* stay on the node's side */
         double depth = fmin(fmax(fmin(g->nw[a], g->nh[a]) * 0.45, 24), 48);
+        unsigned oj = a >= 0 ? ord[4 * (size_t)a + side]++ : 0; /* nest loops sharing node+side */
+        depth += 16 * (double)oj;
+        span = fmax(16, span - 8 * (double)oj);
         double P[8];
         switch (side) {
         case 1: P[0] = x - span / 2, P[1] = y + hh, P[2] = x - span / 2, P[3] = y + hh + depth,
@@ -3045,6 +3057,7 @@ static mmd_status loops_collapse(Graph g[static 1], const LoopSave sv[static 1])
         }
         efl[e] |= EF_LOOPPTS;
     }
+    if (sv->nlabel && g->nlabel) for (size_t v = 0; v < sv->N; v++) sv->nlabel[v] = g->nlabel[v]; /* first N are the originals, wrapped */
     g->nn = sv->N, g->ne = E;
     g->nid = sv->nid, g->nlabel = sv->nlabel, g->nclass = sv->nclass, g->nstyle = sv->nstyle;
     g->nshape = sv->nshape, g->nparent = sv->nparent, g->nflags = sv->nflags;

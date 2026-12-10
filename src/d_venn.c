@@ -14,7 +14,7 @@
 #include "text.h"
 
 enum { MAXS = 16 };
-typedef struct VArea { unsigned mask; Str label; double size; bool has_label; } VArea;
+typedef struct VArea { unsigned mask; Str label; double size; } VArea;
 typedef struct VText { unsigned mask; Str id, label; } VText;
 typedef struct VStyle { Str fill, fop, stroke, sw, color; } VStyle;
 typedef struct VSty { Str key; unsigned mask; VStyle s; } VSty;
@@ -33,8 +33,8 @@ static void venn_css(Buf b[static 1]) {
 static double lens(double r1, double r2, double d) { /* area of intersection of two circles */
     if (d >= r1 + r2) return 0;
     if (d <= fabs(r1 - r2)) { double r = fmin(r1, r2); return M_PI * r * r; }
-    double a = r1 * r1 * acos((d * d + r1 * r1 - r2 * r2) / (2 * d * r1));
-    double b = r2 * r2 * acos((d * d + r2 * r2 - r1 * r1) / (2 * d * r2));
+    double a = r1 * r1 * acos(fmin(fmax((d * d + r1 * r1 - r2 * r2) / (2 * d * r1), -1), 1));
+    double b = r2 * r2 * acos(fmin(fmax((d * d + r2 * r2 - r1 * r1) / (2 * d * r2), -1), 1));
     return a + b - 0.5 * sqrt(fmax(0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)));
 }
 
@@ -177,6 +177,7 @@ DIAG_FN(venn_render) {
             mask |= 1u << si, cnt++;
         }
         if (is_set ? cnt != 1 : cnt < 2) return diag_fail(err_off, msg, lo, is_set ? "set takes one identifier" : "union requires multiple identifiers");
+        if ((unsigned)__builtin_popcount(mask) != cnt) return diag_fail(err_off, msg, lo, "duplicate identifier"); /* union a,a would masquerade as set a's own area */
         cnt = (unsigned)__builtin_popcount(mask);
         if (isnan(size)) size = 10.0 / (cnt * cnt);
         Str l = has_label ? lab : is_set ? ids[__builtin_ctz(mask)] : (Str){};
@@ -186,8 +187,8 @@ DIAG_FN(venn_render) {
         size_t j = 0;
         while (j < ar.n && ar.v[j].mask != mask) j++;
         if (j == ar.n && ar.n >= 256) return diag_fail(err_off, msg, lo, "too many areas");
-        if (j == ar.n) { if (!VEC_PUSH(a, &ar, ((VArea){mask, l, size, has_label || is_set}))) return MMD_ERR_NOMEM; }
-        else ar.v[j] = (VArea){mask, l, size, has_label || is_set};
+        if (j == ar.n) { if (!VEC_PUSH(a, &ar, ((VArea){mask, l, size}))) return MMD_ERR_NOMEM; }
+        else ar.v[j] = (VArea){mask, l, size};
         cur = mask;
     }
     if (!ns) return diag_fail(err_off, msg, off, "venn needs at least one set");
@@ -257,7 +258,9 @@ DIAG_FN(venn_render) {
                 if (d > bd) bd = d, bx = px, by = py;
             }
         }
-        for (double stp = R[0] / 20; stp > 1e-3; stp /= 2)
+        double step0 = 0; /* start from the coarsest member grid, not R[0]: set 0 may not be in this region */
+        for (size_t j = 0; j < ns; j++) if (m >> j & 1) step0 = fmax(step0, R[j]);
+        for (double stp = step0 / 20; stp > 1e-3; stp /= 2)
             for (int rep = 0; rep < 8; rep++) {
                 bool moved = false;
                 for (int dxi = -1; dxi <= 1; dxi++) for (int dyi = -1; dyi <= 1; dyi++) {
