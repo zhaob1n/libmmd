@@ -203,7 +203,7 @@ static size_t scan_js_number(Str s, size_t i, double out[static 1]) {
         size_t f0 = i;
         while (i < s.n && is_digit(s.p[i])) i++;
         if (i > f0) has_frac = true;
-        else i--; /* "1." is 1; "." alone is not a number */
+        else if (!has_int) i--; /* "1." is 1; "." alone is not a number */
     }
     if (!has_int && !has_frac) return 0;
     if (i < s.n && (s.p[i] == 'e' || s.p[i] == 'E')) {

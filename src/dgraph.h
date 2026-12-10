@@ -33,7 +33,7 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
                 const char *restrict cls);
 /* svg root with viewBox, <style>, white background */
 void dg_head(Buf b[restrict static 1], BBox bb, double margin, const char kind[restrict static 1], size_t ncss,
-             const char css[restrict static ncss]);
+             const char css[restrict ncss]);
 #define DG_HEAD(b, bb, m, kind, css) dg_head((b), (bb), (m), (kind), sizeof(css) - 1, (css))
 void dg_rect(Buf b[restrict static 1], double x, double y, double w, double h, double rx, const char *restrict cls);
 void dg_line(Buf b[restrict static 1], double x1, double y1, double x2, double y2, const char *restrict cls);
@@ -41,7 +41,7 @@ void dg_line(Buf b[restrict static 1], double x1, double y1, double x2, double y
 /* tiny line scanner shared by line-oriented diagram parsers */
 typedef struct LineIt {
     const char *s;
-    size_t n, i, lstart;
+    size_t n, i;
     bool keep_tail; /* keep a trailing ` %%…` and ';' (sankey: mermaid's CSV grammar has neither) */
 } LineIt;
 /* next non-empty, non-comment trimmed line; *off = offset of its first byte */
@@ -99,17 +99,15 @@ BBox dg_tbox(Str s, double fs, double lh, double x, double y, bool centre, const
 [[nodiscard]] Str dg_wrapc(Arena a[static 1], Str s, size_t maxc);
 /* svg head for bb + margin, then body, then </svg>; frees body */
 mmd_status dg_finish(Buf out[restrict static 1], Buf body[restrict static 1], BBox bb, double m,
-                                   const char kind[restrict static 1], size_t ncss, const char css[restrict static ncss]);
+                                   const char kind[restrict static 1], size_t ncss, const char css[restrict ncss]);
 #define DG_FINISH(o, body, bb, m, kind, css) dg_finish((o), (body), (bb), (m), (kind), sizeof(css) - 1, (css))
-#endif
 
 /* opening <text> tag (caller writes the content and "</text>") */
 void dg_text_open(Buf b[restrict static 1], double x, double cy, const char anchor[restrict static 1], const char *restrict cls);
 /* rect with explicit fill (nullptr = class only) */
 void dg_rect_fill(Buf b[restrict static 1], double x, double y, double w, double h, double rx, const char *restrict cls,
                   const char *restrict fill);
-/* palette of mermaid default theme accents, cycling */
-const char *dg_palette(size_t i);
 /* normalise (<br>, quotes) then greedily word-wrap to maxw; nullptr-safe: returns {} on OOM */
 [[nodiscard]] Str dg_wrap(Arena a[static 1], Str raw, double fs, double maxw);
 [[nodiscard]] Str dg_wrapf(Arena a[static 1], Str raw, double fs, double maxw, double (*meas)(Str, double));
+#endif

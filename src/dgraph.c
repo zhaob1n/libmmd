@@ -134,6 +134,7 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
     if (!s.n) return;
     while (label_next_line(s, &pos, &ln)) k++;
     double y = cy - (k - 1) * lh / 2;
+    bool rich = rich_needed(s), bold = false, ital = false;
     pos = 0;
     while (label_next_line(s, &pos, &ln)) {
         buf_lit(b, "<text");
@@ -141,7 +142,7 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
         buf_lit(b, " x=\""); buf_num(b, x); buf_lit(b, "\" y=\""); buf_num(b, y);
         buf_lit(b, "\" text-anchor=\""); buf_cstr(b, anchor);
         buf_lit(b, "\" dominant-baseline=\"central\">");
-        if (rich_needed(ln)) { bool bo = false, it = false; rich_emit_line(b, ln, &bo, &it); }
+        if (rich) rich_emit_line(b, ln, &bold, &ital);
         else buf_xml(b, ln);
         buf_lit(b, "</text>");
         y += lh;
@@ -149,7 +150,7 @@ void dg_text_lh(Buf b[restrict static 1], Str s, double lh, double x, double cy,
 }
 
 void dg_head(Buf b[restrict static 1], BBox bb, double m, const char kind[restrict static 1], size_t ncss,
-             const char css[restrict static ncss]) {
+             const char css[restrict ncss]) {
     double x = bb.x0 - m, y = bb.y0 - m, w = bb.x1 - bb.x0 + 2 * m, h = bb.y1 - bb.y0 + 2 * m;
     size_t kl = strlen(kind);
     buf_lit(b, "<svg xmlns=\"http://www.w3.org/2000/svg\" id=\"mermaid\" class=\""); buf_put(b, kl, kind);
@@ -190,7 +191,6 @@ bool dg_next_line(LineIt it[static 1], Str line[static 1], size_t off[static 1])
         const char *nl = memchr(it->s + it->i, '\n', it->n - it->i);
         size_t e = nl ? (size_t)(nl - it->s) : it->n;
         Str raw = {.p = it->s + it->i, .n = e - it->i};
-        it->lstart = it->i;
         it->i = nl ? e + 1 : e;
         Str t = str_trim(raw);
         if (str_starts(t, S("%%"))) continue;
@@ -199,7 +199,7 @@ bool dg_next_line(LineIt it[static 1], Str line[static 1], size_t off[static 1])
                 t = str_trim((Str){.p = t.p, .n = k});
                 break;
             }
-        while (!it->keep_tail && t.n && t.p[t.n - 1] == ';' && !ent_tail(t)) t.n--;
+        while (!it->keep_tail && t.n && t.p[t.n - 1] == ';' && !ent_tail(t)) t = str_trim((Str){.p = t.p, .n = --t.n});
         if (!t.n) continue;
         bool blk;
         if (dcfg_is_acc(t, &blk)) { /* handled by dcfg (emitted as <title>/<desc>) */
@@ -250,7 +250,8 @@ bool dg_parse_num(Str s, double out[static 1]) {
     if (!nd) return false;
     if (i < s.n && (s.p[i] | 32) == 'e') {
         size_t j = i + 1 + (i + 1 < s.n && (s.p[i + 1] == '-' || s.p[i + 1] == '+'));
-        if (skip_digits(s, j) > j) i = skip_digits(s, j);
+        size_t e1 = skip_digits(s, j);
+        if (e1 > j) i = e1;
     }
     if (i != s.n) return false;
     char tmp[64];
@@ -281,11 +282,6 @@ void dg_rect_fill(Buf b[restrict static 1], double x, double y, double w, double
     if (rx > 0) { buf_lit(b, "\" rx=\""); buf_num(b, rx); }
     if (fill) { buf_lit(b, "\" fill=\""); buf_cstr(b, fill); }
     buf_lit(b, "\"/>");
-}
-const char *dg_palette(size_t i) {
-    static const char *const P[] = {"#ECECFF", "#ffffde", "#f5ffe0", "#b8b8ff", "#ffffab", "#e4ffb8",
-                                    "#ffb8ff", "#b8ffff", "#ffe0e0", "#ff85ff", "#85ffff", "#ffb8b8"};
-    return P[i % countof(P)];
 }
 Str dg_wrap(Arena a[static 1], Str raw, double fs, double maxw) { return dg_wrapf(a, raw, fs, maxw, text_width); }
 
@@ -381,7 +377,7 @@ Str dg_wrapc(Arena a[static 1], Str s, size_t maxc) {
 }
 
 mmd_status dg_finish(Buf out[restrict static 1], Buf body[restrict static 1], BBox bb, double m, const char kind[restrict static 1],
-                     size_t ncss, const char css[restrict static ncss]) {
+                     size_t ncss, const char css[restrict ncss]) {
     if (bb.x0 > bb.x1) bb = (BBox){0, 0, 100, 100};
     if (!body->oom && buf_reserve(out, body->n + ncss + 1024)) {
         dg_head(out, bb, m, kind, ncss, css);

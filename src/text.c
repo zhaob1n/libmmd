@@ -71,6 +71,17 @@ static inline unsigned cp_width(uint32_t cp) {
     if (rng_has(countof(EAW_WF), EAW_WF, cp)) return 2048;
     return 1188;
 }
+/* mermaid entity #name; / #123; at s[i]=='#': decoded codepoint and byte length, 0 when not an entity */
+static bool decode_ent(Str s, size_t i, uint32_t cp[static 1], size_t len[static 1]) {
+    const unsigned char *p = (const unsigned char *)s.p;
+    size_t j = ent_end(s.n, s.p, i);
+    if (!j) return false;
+    uint32_t e = (unsigned)(p[i + 1] - '0') < 10u ? (uint32_t)strtoul((const char *)p + i + 1, nullptr, 10)
+                                                  : ent_lookup(j - i - 1, (const char *)p + i + 1);
+    if (!e) return false;
+    *cp = e, *len = j + 1 - i;
+    return true;
+}
 
 /* Sum of advances plus kerning (1/2048 em), then Chromium's LayoutUnit snap: ceil to 1/64 px. */
 double text_width(Str s, double fs) {
@@ -80,15 +91,19 @@ double text_width(Str s, double fs) {
     uint32_t prev = 0;
     while (i < n) {
         unsigned c = p[i];
+        if (c >= 32 && c < 127 && c != '#') { /* ASCII fast path: advance + kerning, as cp_width would */
+            acc += ASCII_W[c - 32];
+            if (prev && KL[prev - 32]) acc += KT[KL[prev - 32] - 1][c - 32];
+            prev = c;
+            i++;
+            continue;
+        }
         uint32_t cp = c;
         size_t len = 1;
-        if (c == '#') { /* mermaid entity #name; / #123; renders as one glyph */
-            size_t j = ent_end(n, s.p, i);
-            if (j) {
-                uint32_t e = (unsigned)(p[i + 1] - '0') < 10u ? (uint32_t)strtoul((const char *)p + i + 1, nullptr, 10)
-                                                              : ent_lookup(j - i - 1, (const char *)p + i + 1);
-                if (e) { cp = e; len = j + 1 - i; goto have; }
-            }
+        if (c == '#') { /* mermaid entity renders as one glyph */
+            uint32_t e;
+            size_t el;
+            if (decode_ent(s, i, &e, &el)) { cp = e; len = el; goto have; }
         }
         if (c >= 0xF0 && i + 3 < n) { cp = ((c & 7u) << 18) | ((p[i + 1] & 63u) << 12) | ((p[i + 2] & 63u) << 6) | (p[i + 3] & 63u); len = 4; }
         else if (c >= 0xE0 && i + 2 < n) { cp = ((c & 15u) << 12) | ((p[i + 1] & 63u) << 6) | (p[i + 2] & 63u); len = 3; }
@@ -163,6 +178,24 @@ double text_width_os(Str s, double fs) {
     size_t i = 0;
     while (i < s.n) {
         unsigned char c = (unsigned char)s.p[i];
+        if (c == '#') { /* entities render as one glyph, as text_width measures them */
+            uint32_t cp;
+            size_t el;
+            if (decode_ent(s, i, &cp, &el)) {
+                if (cp >= 32 && cp < 127) acc += OS_ADV[cp - 32] * fs / 1000.0;
+                else if (cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                    char u[4];
+                    size_t k = 0;
+                    if (cp < 0x80) u[k++] = (char)cp;
+                    else if (cp < 0x800) u[k++] = (char)(0xC0 | cp >> 6), u[k++] = (char)(0x80 | (cp & 63));
+                    else if (cp < 0x10000) u[k++] = (char)(0xE0 | cp >> 12), u[k++] = (char)(0x80 | ((cp >> 6) & 63)), u[k++] = (char)(0x80 | (cp & 63));
+                    else u[k++] = (char)(0xF0 | cp >> 18), u[k++] = (char)(0x80 | ((cp >> 12) & 63)), u[k++] = (char)(0x80 | ((cp >> 6) & 63)), u[k++] = (char)(0x80 | (cp & 63));
+                    acc += text_width((Str){.p = u, .n = k}, fs);
+                } else acc += cp_width(cp) * fs / 2048.0;
+                i += el;
+                continue;
+            }
+        }
         if (c >= 32 && c < 127) { acc += OS_ADV[c - 32] * fs / 1000.0; i++; continue; }
         size_t j = i + 1;
         while (j < s.n && ((unsigned char)s.p[j] & 0xC0) == 0x80) j++;

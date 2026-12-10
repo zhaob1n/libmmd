@@ -38,13 +38,12 @@ static size_t put_exp(char o[static 8], int e) {
     return 2 + (size_t)snprintf(o + 2, 6, "%d", abs(e));
 }
 
-/* x.toExponential(f); f < 0: as many digits as x needs */
+/* x.toExponential(f); f >= 0 always (after_align clamps precision) */
 static size_t to_exp(double x, int f, char o[static 40]) {
     char d[21];
     int e = 0;
     size_t k;
-    if (x == 0) k = f < 0 ? 1 : (size_t)f + 1, memset(d, '0', k);
-    else if (f < 0) k = num_shortest(x, d, &e), e--;
+    if (x == 0) k = (size_t)f + 1, memset(d, '0', k);
     else k = (size_t)f + 1, e = sig_digits(x, f + 1, d);
     size_t n = 0;
     o[n++] = d[0];
