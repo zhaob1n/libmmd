@@ -257,10 +257,15 @@ mmd_status af_svg(const Graph *g, const AfInfo *inf, Buf *b) {
             buf_lit(b, "\" rx=\"10\""); colors(b, dg_redux(cont_slot(co))); buf_lit(b, "/>");
             double ty = y - hh + 8 + AF_LH / 2;
             dg_text(b, g->nlabel[v], AF_FS, x, ty, "middle", nullptr);
-            dg_line(b, x - hw + 8, ty + AF_LH / 2 + 3, x + hw - 8, ty + AF_LH / 2 + 3, "sep");
+            unsigned kl = 0;
+            size_t pos = 0;
+            Str ln;
+            while (label_next_line(g->nlabel[v], &pos, &ln)) kl++;
+            double by = ty + (kl ? kl : 1) * AF_LH / 2; /* bottom of the (possibly wrapped) title block */
+            dg_line(b, x - hw + 8, by + 3, x + hw - 8, by + 3, "sep");
             for (int k = -1; k <= 1; k++) {
                 buf_lit(b, "<circle class=\"dot\" cx=\""); buf_num(b, x + 10 * k); buf_lit(b, "\" cy=\"");
-                buf_num(b, ty + AF_LH / 2 + 13); buf_lit(b, "\" r=\"2.5\"/>");
+                buf_num(b, by + 13); buf_lit(b, "\" r=\"2.5\"/>");
             }
             continue;
         }

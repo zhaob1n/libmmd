@@ -23,8 +23,8 @@ static const Theme THEMES[] = {
 static_assert(countof(THEMES) == MMD_THEME_NEUTRAL + 1, "theme table covers mmd_theme");
 
 
-static void emit_css(Buf b[static 1], const Theme t[static 1]) {
-    buf_lit(b, "#mermaid{font-family:"); buf_cstr(b, t->font); buf_lit(b, ";font-size:16px;fill:"); buf_cstr(b, t->text); buf_lit(b, ";}");
+static void emit_css(Buf b[static 1], const Theme t[static 1], double fs) {
+    buf_lit(b, "#mermaid{font-family:"); buf_cstr(b, t->font); buf_lit(b, ";font-size:"); buf_num(b, fs); buf_lit(b, "px;fill:"); buf_cstr(b, t->text); buf_lit(b, ";}");
     buf_lit(b, "#mermaid .node rect,#mermaid .node circle,#mermaid .node ellipse,#mermaid .node polygon,#mermaid .node path{fill:");
     buf_cstr(b, t->node_fill); buf_lit(b, ";stroke:"); buf_cstr(b, t->node_stroke); buf_lit(b, ";stroke-width:1px;}");
     buf_lit(b, "#mermaid .flowchart-link{stroke:"); buf_cstr(b, t->line); buf_lit(b, ";fill:none;stroke-width:1px;}#mermaid .thick{stroke-width:3.5px;}#mermaid .dotted{stroke-dasharray:3;}");
@@ -93,22 +93,32 @@ static void css_out(Buf b[static 1], Str css, bool text) {
     }
 }
 
-static Str find_classdef(const Graph g[static 1], Str name) {
+/* mermaid appends the styles of every classDef with this name, in order */
+static void apply_classdef(Buf b[static 1], const Graph g[static 1], Str name, bool text) {
     for (size_t i = 0; i < g->classdefs.n; i++)
-        if (str_eq(g->classdefs.v[i].name, name)) return g->classdefs.v[i].css;
-    return (Str){};
+        if (str_eq(g->classdefs.v[i].name, name)) css_out(b, g->classdefs.v[i].css, text);
+}
+
+/* a self-loop on a hidden (subgraph-ref) node has no place to draw: skip it in bbox, path and label alike */
+static bool hidden_self_loop(const Graph g[static 1], size_t e) {
+    int32_t v = g->efrom[e];
+    return v != NONE && v == g->eto[e] && (g->nflags[v] & NF_HIDDEN);
+}
+static bool synth_self_loop(const Graph g[static 1], size_t e) {
+    int32_t v = g->efrom[e];
+    return v != NONE && v == g->eto[e] && !(g->nflags[v] & NF_HIDDEN) && !(g->eflags[e] & EF_LOOPPTS);
 }
 
 void flow_style_attr(Buf b[restrict static 1], const Graph g[restrict static 1], Str classes, Str style, bool text, bool node) {
     size_t mark = b->n;
     buf_lit(b, " style=\"");
     size_t body = b->n;
-    if (node) css_out(b, find_classdef(g, S("default")), text);
+    if (node) apply_classdef(b, g, S("default"), text);
     Str cl = classes;
     while (cl.n) {
         const char *sp = memchr(cl.p, ' ', cl.n);
         size_t len = sp ? (size_t)(sp - cl.p) : cl.n;
-        css_out(b, find_classdef(g, (Str){.p = cl.p, .n = len}), text);
+        apply_classdef(b, g, (Str){.p = cl.p, .n = len}, text);
         cl.p += len; cl.n -= len;
         if (cl.n) cl.p++, cl.n--;
     }
@@ -279,11 +289,14 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     for (size_t s = 0; s < g->ns; s++)
         if (g->sw[s] > 0) bb_add(&bb, g->sx[s], g->sy[s], g->sx[s] + g->sw[s], g->sy[s] + g->sh[s]);
     for (size_t e = 0; e < g->ne; e++) {
-        const double *P = g->pts.v + g->eptoff[e];
-        for (uint32_t i = 0; i < g->eptn[e]; i++) bb_add(&bb, P[2 * i], P[2 * i + 1], P[2 * i], P[2 * i + 1]);
-        if (g->elw[e] > 0 && (g->eptn[e] || g->efrom[e] == g->eto[e]))
+        bool hidden_self = hidden_self_loop(g, e);
+        if (!hidden_self) {
+            const double *P = g->pts.v + g->eptoff[e];
+            for (uint32_t i = 0; i < g->eptn[e]; i++) bb_add(&bb, P[2 * i], P[2 * i + 1], P[2 * i], P[2 * i + 1]);
+        }
+        if (g->elw[e] > 0 && !hidden_self && (g->eptn[e] || g->efrom[e] == g->eto[e]))
             bb_add(&bb, g->elx[e] - g->elw[e] / 2, g->ely[e] - g->elh[e] / 2, g->elx[e] + g->elw[e] / 2, g->ely[e] + g->elh[e] / 2);
-        if (g->efrom[e] == g->eto[e] && !(g->nflags[g->efrom[e]] & NF_HIDDEN) && !(g->eflags && (g->eflags[e] & EF_LOOPPTS))) {
+        if (synth_self_loop(g, e)) {
             int32_t v = g->efrom[e];
             unsigned k = 0; /* same nesting index as the drawn loop; include its control polygon */
             for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
@@ -303,7 +316,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     dcfg_svg_aria(b); /* closes the tag; <title>/<desc> from accTitle/accDescr */
     buf_lit(b, "<style>");
     const Theme *th = &THEMES[g->theme <= MMD_THEME_NEUTRAL && g->theme ? g->theme : MMD_THEME_DEFAULT];
-    emit_css(b, th);
+    emit_css(b, th, fs);
     dcfg_theme_css(b, "flowchart"); /* themeVariables overrides, same table as the other diagrams */
     for (size_t e = 0; e < g->ne; e++) if (g->eflags[e] & EF_ANIM) { buf_lit(b, ANIM_CSS); break; }
     buf_lit(b, "</style>");
@@ -333,7 +346,8 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     for (size_t i = 0; i < g->linkstyles.n; i++) if (g->linkstyles.v[i].idx < 0) lsdef = g->linkstyles.v[i].css;
     for (size_t e = 0; e < g->ne; e++) {
         if (g->estroke[e] == ST_INVISIBLE) continue;
-        bool self = g->efrom[e] == g->eto[e] && !(g->eflags && (g->eflags[e] & EF_LOOPPTS));
+        bool self = synth_self_loop(g, e);
+        if (hidden_self_loop(g, e)) continue;
         if (!g->eptn[e] && !self) continue;
         buf_lit(b, "<path id=\"");
         if (g->eid && g->eid[e].n) buf_xml(b, g->eid[e]);
@@ -344,7 +358,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
         buf_lit(b, "\" class=\"flowchart-link");
         if (g->estroke[e] == ST_THICK) buf_lit(b, " thick");
         else if (g->estroke[e] == ST_DOTTED) buf_lit(b, " dotted");
-        if (g->eflags && (g->eflags[e] & EF_ANIM))
+        if (g->eflags[e] & EF_ANIM)
             buf_cstr(b, (g->eflags[e] & EF_ANIM_SLOW) ? " edge-animation-slow" : " edge-animation-fast");
         buf_lit(b, "\" d=\"");
         if (self) {
@@ -376,6 +390,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
     buf_lit(b, "</g><g class=\"edgeLabels\">");
     for (size_t e = 0; e < g->ne; e++) {
         if (!g->elabel[e].n || g->estroke[e] == ST_INVISIBLE) continue;
+        if (hidden_self_loop(g, e)) continue;
         if (!g->eptn[e] && g->efrom[e] != g->eto[e]) continue;
         double x = g->elx[e], y = g->ely[e], w = g->elw[e], h = g->elh[e];
         buf_lit(b, "<g class=\"edgeLabel\"><rect class=\"background\" x=\""); buf_num(b, x - w / 2);
