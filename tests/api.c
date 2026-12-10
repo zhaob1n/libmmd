@@ -21,7 +21,7 @@ int main(void) {
     const char *svg;
     size_t n;
     if (mmd_context_render_svg(c, sizeof bad - 1, bad, nullptr, &svg, &n, &e) == MMD_OK) puts("note: lenient parse");
-    if (mmd_context_render_svg(c, sizeof src - 1, src, nullptr, &svg, &n, &e) || n != b.len) return 1;
+    if (mmd_context_render_svg(c, sizeof src - 1, src, nullptr, &svg, &n, &e) || n != b.len || memcmp(svg, b.data, n) != 0) return 1;
     mmd_context_free(c);
     mmd_buffer_free(&b);
     /* a context keeps the theme it derived last: the same theme and themeVariables give it back,

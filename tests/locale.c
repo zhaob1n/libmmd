@@ -2,45 +2,13 @@
  * its own locale afterwards. Renders every file named on the command line plus inputs that reach each
  * printf/strtod site, in "C" and then in a comma locale: the first one installed, else one compiled
  * for the run with localedef; skips where that fails too. */
-#define _GNU_SOURCE
-#include <fcntl.h>
-#include <ftw.h>
 #include <locale.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #include "mmd.h"
+#include "qa/qa.h"
 
-static const char *comma_locale(void) {
-    static const char *const COMMA[] = {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8", "nl_NL.UTF-8",
-                                        "ru_RU.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8", "pt_BR.UTF-8"};
-    for (size_t i = 0; i < sizeof COMMA / sizeof *COMMA; i++)
-        if (setlocale(LC_ALL, COMMA[i]) && !strcmp(localeconv()->decimal_point, ",")) return COMMA[i];
-    return nullptr;
-}
-
-/* de_DE.UTF-8 in a directory of its own, which LOCPATH then names and exit() removes. localedef's
- * status is not checked: it reports warnings as failure, and comma_locale() says whether the result
- * works. */
-static char locpath[64] = "/tmp/mmd-locale.XXXXXX";
-static int rm_one(const char *path, const struct stat *, int, struct FTW *) { return remove(path); }
-static void rm_locale(void) { nftw(locpath, rm_one, 8, FTW_DEPTH | FTW_PHYS); }
-static bool compile_locale(void) {
-    char out[96];
-    if (!mkdtemp(locpath) || atexit(rm_locale) != 0) return false;
-    snprintf(out, sizeof out, "%s/de_DE.UTF-8", locpath);
-    char *const argv[] = {"localedef", "-i", "de_DE", "-f", "UTF-8", out, nullptr};
-    posix_spawn_file_actions_t quiet;
-    pid_t pid;
-    if (posix_spawn_file_actions_init(&quiet) != 0) return false;
-    bool ran = posix_spawn_file_actions_addopen(&quiet, 2, "/dev/null", O_WRONLY, 0) == 0 &&
-               posix_spawnp(&pid, argv[0], &quiet, nullptr, argv, environ) == 0 && waitpid(pid, nullptr, 0) == pid;
-    posix_spawn_file_actions_destroy(&quiet);
-    return ran && setenv("LOCPATH", locpath, 1) == 0;
-}
 
 static const char *const INLINE[] = {
     "%%{init: {\"pie\": {\"textPosition\": 0.6}}}%%\npie\n  \"a\" : 1\n  \"b\" : 3\n",
@@ -61,20 +29,9 @@ static Out render(size_t n, const char src[static n]) {
     return (Out){st, st ? 0 : b.len, st ? nullptr : b.data};
 }
 
-static char *slurp(const char *path, size_t n[static 1]) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return nullptr;
-    char *p = nullptr;
-    size_t cap = 0;
-    *n = 0;
-    for (size_t k; (p = realloc(p, cap += 1 << 16)) && (k = fread(p + *n, 1, cap - *n, f)) > 0;) *n += k;
-    fclose(f);
-    return p;
-}
 
 int main(int argc, char **argv) {
-    const char *loc = comma_locale();
-    if (!loc && compile_locale()) loc = comma_locale();
+    const char *loc = qa_comma_locale();
     if (!loc) { puts("locale: skipped (no comma-decimal locale installed, and localedef made none)"); return 0; }
 
     size_t ni = sizeof INLINE / sizeof *INLINE, total = ni + (size_t)(argc - 1), bad = 0, rendered = 0;
@@ -84,7 +41,7 @@ int main(int argc, char **argv) {
     if (!src || !len || !ref) return 1;
     for (size_t i = 0; i < ni; i++) src[i] = (char *)INLINE[i], len[i] = strlen(INLINE[i]);
     for (int a = 1; a < argc; a++)
-        if (!(src[ni + a - 1] = slurp(argv[a], &len[ni + a - 1]))) { fprintf(stderr, "locale: cannot read %s\n", argv[a]); return 1; }
+        if (!(src[ni + a - 1] = qa_try_read(argv[a], &len[ni + a - 1]))) { fprintf(stderr, "locale: cannot read %s\n", argv[a]); return 1; }
 
     setlocale(LC_ALL, "C");
     for (size_t i = 0; i < total; i++) ref[i] = render(len[i], src[i]);
