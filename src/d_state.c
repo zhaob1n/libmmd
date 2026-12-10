@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* stateDiagram / stateDiagram-v2: composite states (nested clusters), concurrency regions (--),
  * [*] start/end per scope, fork/join/choice, descriptions, notes, classDef/class/:::, direction.
  * Layout reuses flow_layout via a pre-sized Graph (dgraph.h). */
@@ -6,14 +7,15 @@
 #include "dcfg.h"
 #include "dgraph.h"
 #include "diagrams.h"
+#include "sort.h"
 #include "text.h"
 
 typedef enum : uint8_t { SK_STATE, SK_START, SK_END, SK_FORK, SK_JOIN, SK_CHOICE, SK_COMPOSITE } SKind;
 typedef struct Note { int32_t v; bool left; Str text; uint32_t ord, at; } Note; /* at: transitions before it */
 /* one `state X { ... }` block: its states go in `region`, the composite until a `--` splits the block.
  * dir: the block's `direction`, the composite's unless the block splits, then its regions' */
-typedef struct Frame { int32_t comp, region; uint32_t blk, ord0; Dir dir; bool split; } Frame;
-typedef struct CDef { Str name, css; } CDef;
+typedef struct Frame { int32_t comp, region; uint32_t blk, ord0; Dir dir; bool split; VEC(int32_t) mem; } Frame;
+constexpr unsigned ST_MAX_DEPTH = 64; /* parser frame stack; every layout limit derives from it */
 
 typedef struct StP {
     Arena *A;
@@ -24,9 +26,8 @@ typedef struct StP {
     VEC(uint32_t) ord; /* per node: its place in mermaid's node list, UNSEEN until a statement draws it */
     VEC(uint32_t) blk; /* per node: the block that put it in its parent (0: none, the root) */
     VEC(Note) notes;
-    VEC(CDef) cdefs;
     uint8_t *ext;      /* per cluster: 1 when a transition crosses it, so its parent's graph lays it out */
-    Frame stk[64];
+    Frame stk[ST_MAX_DEPTH];
     unsigned depth;
     uint32_t seq;  /* next place in mermaid's node list */
     uint32_t nblk; /* blocks opened so far */
@@ -50,9 +51,11 @@ static uint32_t cur_blk(const StP p[static 1]) { return p->depth ? p->stk[p->dep
             !VEC_PUSH(p->A, &p->ccl, NONE) || !VEC_PUSH(p->A, &p->ord, UNSEEN) || !VEC_PUSH(p->A, &p->blk, cur_blk(p)))
             return NONE;
         p->g.nparent[v] = cur_scope(p);
+        if (p->depth && !VEC_PUSH(p->A, &p->stk[p->depth - 1].mem, v)) return NONE;
     } else if (p->g.nparent[v] == NONE && cur_scope(p) != NONE && p->kind.v[v] != SK_COMPOSITE) {
         p->g.nparent[v] = cur_scope(p); /* first referenced outside, defined inside a composite */
         p->blk.v[v] = cur_blk(p);
+        if (!VEC_PUSH(p->A, &p->stk[p->depth - 1].mem, v)) return NONE;
     }
     if (k != SK_STATE) p->kind.v[v] = (uint8_t)k;
     return v;
@@ -93,7 +96,7 @@ static void seen(StP p[static 1], int32_t v) {
     }
     int32_t v = state(p, id, SK_STATE);
     if (v != NONE) seen(p, v);
-    if (v != NONE && cls.n) p->g.nclass[v] = str_trim(cls);
+    if (v != NONE && cls.n && !graph_add_class(p->A, &p->g.nclass[v], str_trim(cls))) return NONE;
     return v;
 }
 
@@ -137,7 +140,8 @@ static mmd_status new_region(StP p[static 1], size_t off) {
     if (!f->split) { /* what the block has put in the composite so far is its first region */
         int32_t r0 = add_region(p, f, f->ord0);
         if (r0 == NONE) return MMD_ERR_NOMEM;
-        for (size_t v = 0; v < g->nn; v++) {
+        for (size_t m = 0; m < f->mem.n; m++) {
+            int32_t v = f->mem.v[m];
             int32_t c = p->ccl.v[v];
             if (g->nparent[v] != f->comp || p->blk.v[v] != f->blk || c == r0) continue;
             g->nparent[v] = r0;
@@ -163,11 +167,6 @@ static mmd_status add_desc(StP p[static 1], int32_t v, Str d) {
     return dst->n ? MMD_OK : MMD_ERR_NOMEM;
 }
 
-static const char *find_sub(Str s, Str needle) {
-    for (size_t k = 0; k + needle.n <= s.n; k++)
-        if (memcmp(s.p + k, needle.p, needle.n) == 0) return s.p + k;
-    return nullptr;
-}
 
 /* directions as mermaid's layout settles them, outer clusters first. A cluster that a transition
  * crosses (one end inside it, one outside; a transition to a composite itself does not cross it)
@@ -239,24 +238,21 @@ static mmd_status parse(StP p[static 1], LineIt it[static 1]) {
             continue;
         }
         if (str_eq(line, S("--"))) { mmd_status st = new_region(p, off); if (st) return st; continue; }
-        if (str_starts(w, S("accTitle")) || str_starts(w, S("accDescr")) || str_eq(w, S("hide")) ||
-            str_eq(w, S("scale")) || str_eq(w, S("style")) || str_eq(w, S("click")))
+        if (str_eq(w, S("hide")) || str_eq(w, S("scale")) || str_eq(w, S("style")) || str_eq(w, S("click")))
             continue;
         if (str_eq(w, S("classDef"))) {
             Str name = dg_word(&rest);
             if (!name.n) return sfail(p, off, "classDef needs a name");
-            if (!VEC_PUSH(p->A, &p->cdefs, ((CDef){.name = name, .css = rest}))) return MMD_ERR_NOMEM;
+            if (!VEC_PUSH(p->A, &p->g.classdefs, ((ClassDef){.name = name, .css = rest}))) return MMD_ERR_NOMEM;
             continue;
         }
         if (str_eq(w, S("class"))) {
             Str ids = dg_word(&rest), cls = dg_word(&rest);
-            while (ids.n) {
-                const char *c = memchr(ids.p, ',', ids.n);
-                Str id = {.p = ids.p, .n = c ? (size_t)(c - ids.p) : ids.n};
-                int32_t v = state(p, str_trim(id), SK_STATE);
+            Str lst = ids, id;
+            while (str_next_item(&lst, ',', &id)) {
+                int32_t v = state(p, id, SK_STATE);
                 if (v == NONE) return MMD_ERR_NOMEM;
-                g->nclass[v] = cls;
-                ids = c ? (Str){.p = c + 1, .n = ids.n - id.n - 1} : (Str){};
+                if (!graph_add_class(p->A, &g->nclass[v], cls)) return MMD_ERR_NOMEM;
             }
             continue;
         }
@@ -321,7 +317,7 @@ static mmd_status parse(StP p[static 1], LineIt it[static 1]) {
             if (str_starts(id, S("[*]"))) return sfail(p, off, "invalid state name");
             const char *cc = memchr(id.p, ':', id.n);
             Str desc = {};
-            if (cc && !(cc + 2 < id.p + id.n && cc[1] == ':' && cc[2] == ':')) { /* state A:desc */
+            if (cc && !((size_t)(cc - id.p) + 2 < id.n && cc[1] == ':' && cc[2] == ':')) { /* state A:desc */
                 desc = (Str){.p = cc + 1, .n = id.n - (size_t)(cc + 1 - id.p)};
                 id.n = (size_t)(cc - id.p);
             }
@@ -342,12 +338,12 @@ static mmd_status parse(StP p[static 1], LineIt it[static 1]) {
             if (open) { mmd_status st = open_composite(p, v, off); if (st) return st; }
             continue;
         }
-        const char *arr = find_sub(line, S("-->"));
+        const char *arr = memmem(line.p, line.n, "-->", 3);
         if (arr) {
             Str a = str_trim((Str){.p = line.p, .n = (size_t)(arr - line.p)});
             Str r = {.p = arr + 3, .n = line.n - (size_t)(arr + 3 - line.p)};
             const char *c = memchr(r.p, ':', r.n);
-            while (c && c + 2 < r.p + r.n && c[1] == ':' && c[2] == ':') /* skip ::: */
+            while (c && (size_t)(c - r.p) + 2 < r.n && c[1] == ':' && c[2] == ':') /* skip ::: */
                 c = memchr(c + 3, ':', (size_t)(r.p + r.n - c - 3));
             Str b = str_trim((Str){.p = r.p, .n = c ? (size_t)(c - r.p) : r.n});
             Str lab = c ? (Str){.p = c + 1, .n = r.n - (size_t)(c + 1 - r.p)} : (Str){};
@@ -362,7 +358,7 @@ static mmd_status parse(StP p[static 1], LineIt it[static 1]) {
         /* "Id : description" or bare "Id" */
         const char *c = memchr(line.p, ':', line.n);
         Str id = str_trim((Str){.p = line.p, .n = c ? (size_t)(c - line.p) : line.n});
-        if (c && c + 2 < line.p + line.n && c[1] == ':' && c[2] == ':') { id = line; c = nullptr; }
+        if (c && (size_t)(c - line.p) + 2 < line.n && c[1] == ':' && c[2] == ':') { id = line; c = nullptr; }
         for (size_t k = 0; k < id.n; k++)
             if (is_sp(id.p[k]) || id.p[k] == '{' || id.p[k] == '}' || id.p[k] == '-' || id.p[k] == '<' || id.p[k] == '>')
                 return sfail(p, off + k, "unrecognised statement in state diagram");
@@ -392,15 +388,29 @@ constexpr char CSS[] =
     "#mermaid .note{fill:#fff5ad;stroke:#aaaa33;stroke-width:1px;}"
     "#mermaid .note-l{stroke:#333;stroke-width:1px;stroke-dasharray:5;}"; /* mermaid: .transition.note-edge */
 
-static void css_attr(Buf b[static 1], const StP p[static 1], Str cls) {
-    for (size_t i = 0; i < p->cdefs.n; i++) {
-        if (!str_eq(p->cdefs.v[i].name, cls)) continue;
-        Str c = p->cdefs.v[i].css;
-        buf_lit(b, " style=\"");
-        dg_css_put(b, c);
-        buf_ch(b, '"');
-        return;
+static bool tok_seen(Str cls, size_t upto, Str tok) {
+    size_t i = 0;
+    while (i < upto) {
+        while (i < upto && (cls.p[i] == ' ' || cls.p[i] == ',')) i++;
+        size_t s = i;
+        while (i < upto && cls.p[i] != ' ' && cls.p[i] != ',') i++;
+        if (i - s == tok.n && !memcmp(cls.p + s, tok.p, tok.n)) return true;
     }
+    return false;
+}
+static void css_attr(Buf b[static 1], const Graph g[static 1], Str cls) {
+    size_t mark = b->n;
+    buf_lit(b, " style=\"");
+    size_t body = b->n;
+    for (size_t i = 0; i < cls.n;) {
+        while (i < cls.n && (cls.p[i] == ' ' || cls.p[i] == ',')) i++;
+        size_t s = i;
+        while (i < cls.n && cls.p[i] != ' ' && cls.p[i] != ',') i++;
+        Str tok = {.p = cls.p + s, .n = i - s};
+        if (tok.n && !tok_seen(cls, s, tok)) dg_class_css(b, g, tok, false);
+    }
+    if (b->n == body) b->n = mark;
+    else buf_ch(b, '"');
 }
 
 
@@ -437,20 +447,23 @@ static int32_t sc_at(const StP p[static 1], int32_t c) {
 static int32_t node_elem(const StP p[static 1], int32_t v) { return p->ccl.v[v] != NONE ? el_cl(p->ccl.v[v]) : v; }
 static Str elem_id(const StP p[static 1], int32_t e) { return e >= 0 ? p->g.nid[e] : p->g.sid[-e - 2]; }
 
-/* path root..leaf of elements (deeper nesting is cut off); returns length */
-constexpr unsigned PATH_MAX_ELEMS = 160;
+/* path root..leaf of elements; 0 past the parser's nesting limit */
+constexpr unsigned PATH_MAX_ELEMS = 2 * ST_MAX_DEPTH + 2; /* leaf + composite/region per level */
 static unsigned elem_path(const StP p[static 1], int32_t e, int32_t out[static PATH_MAX_ELEMS]) {
     int32_t tmp[PATH_MAX_ELEMS];
     unsigned k = 0;
     tmp[k++] = e;
-    for (int32_t c = elem_parent(p, e); c != NONE && k < PATH_MAX_ELEMS; c = p->g.sparent[c]) tmp[k++] = el_cl(c);
+    int32_t c = elem_parent(p, e);
+    for (; c != NONE && k < PATH_MAX_ELEMS; c = p->g.sparent[c]) tmp[k++] = el_cl(c);
+    if (c != NONE) return 0;
     for (unsigned i = 0; i < k; i++) out[i] = tmp[k - 1 - i];
     return k;
 }
-typedef struct Slot { uint64_t key; int32_t el; } Slot;
+typedef struct Slot { uint32_t scope; uint64_t key; int32_t el; } Slot;
 static int slot_cmp(const void *a, const void *b) {
-    uint64_t x = ((const Slot *)a)->key, y = ((const Slot *)b)->key;
-    return (x > y) - (x < y);
+    const Slot *x = a, *y = b;
+    if (x->scope != y->scope) return (x->scope > y->scope) - (x->scope < y->scope);
+    return (x->key > y->key) - (x->key < y->key);
 }
 
 typedef struct Ctx {
@@ -462,7 +475,12 @@ typedef struct Ctx {
     double *ntx, *nty, *ntw, *nth; /* per note: absolute centre and size */
     int32_t *nlv;      /* per note: its node in its scope's graph */
     int32_t *lcl;      /* per cluster: its local cluster in its scope's graph, or NONE */
-    Slot *slot;        /* build_scope's scratch: room for every node and note */
+    Slot *eslot;       /* elements bucketed by scope index, each bucket in node-list order */
+    size_t *eoff;      /* S+2 offsets into eslot */
+    int32_t *ebuck;    /* edges bucketed by (scope index, late), each in source order */
+    size_t *eboff;     /* 2*(S+1)+1 offsets into ebuck */
+    int32_t *nbuck;    /* notes bucketed like ebuck */
+    size_t *nboff;
     double fs;
 } Ctx;
 
@@ -538,26 +556,27 @@ static mmd_status add_composite(Ctx c[static 1], Scope s[static 1], int32_t r) {
     return lv == NONE ? MMD_ERR_NOMEM : set_lparent(c, s, sc_at(c->p, g->sparent[r]), lv, g->sparent[r]);
 }
 
+static mmd_status note_edge(Ctx c[static 1], Scope s[static 1], size_t i) {
+    StP *p = c->p;
+    const Note *no = &p->notes.v[i];
+    int32_t of = node_elem(p, no->v);
+    int32_t sv = graph_find(&s->lg, elem_id(p, of)), lv = c->nlv[i];
+    if (sv == NONE) return MMD_OK;
+    int32_t le = dg_edge(&s->lg, no->left ? lv : sv, no->left ? sv : lv, (Str){});
+    if (le == NONE) return MMD_ERR_NOMEM;
+    s->lg.estroke[le] = ST_DOTTED;
+    return MMD_OK;
+}
+
 /* the scope's graph as mermaid hands it to dagre, whose order step starts from insertion order:
  * nodes as mermaid's node list has them, then the transitions and note links as the source does,
  * except that those touching a composite state come last (adjustClustersAndEdges re-adds them) */
 static mmd_status build_scope(Ctx c[static 1], Scope s[static 1], int32_t cl) {
     StP *p = c->p;
     Graph *g = &p->g, *lg = &s->lg;
-    Slot *sl = c->slot;
-    size_t n = 0;
-    for (size_t v = 0; v < g->nn; v++) {
-        int32_t e = node_elem(p, (int32_t)v);
-        if (sc_at(p, elem_parent(p, e)) != cl) continue;
-        sl[n] = (Slot){.key = (uint64_t)p->ord.v[v] << 32 | n, .el = e};
-        n++;
-    }
-    for (size_t i = 0; i < p->notes.n; i++) {
-        if (sc_at(p, elem_parent(p, node_elem(p, p->notes.v[i].v))) != cl) continue;
-        sl[n] = (Slot){.key = (uint64_t)p->notes.v[i].ord << 32 | n, .el = NOTE_EL0 + (int32_t)i};
-        n++;
-    }
-    qsort(sl, n, sizeof *sl, slot_cmp);
+    size_t si = (size_t)sc_ix(cl);
+    Slot *sl = c->eslot + c->eoff[si];
+    size_t n = c->eoff[si + 1] - c->eoff[si];
     s->elem = ANEW(p->A, int32_t, n + 1);
     s->ccl = ANEW(p->A, int32_t, g->ns + p->notes.n + 1);
     if (!s->elem || !s->ccl) return MMD_ERR_NOMEM;
@@ -587,25 +606,24 @@ static mmd_status build_scope(Ctx c[static 1], Scope s[static 1], int32_t cl) {
         mmd_status st = set_lparent(c, s, cl, lv, g->nparent[e]);
         if (st) return st;
     }
-    for (unsigned late = 0; late < 2; late++)
-        for (size_t e = 0, i = 0; e <= g->ne; e++) {
-            for (; i < p->notes.n && p->notes.v[i].at == e; i++) {
-                const Note *no = &p->notes.v[i];
-                int32_t of = node_elem(p, no->v);
-                if (sc_at(p, elem_parent(p, of)) != cl || (of < 0) != (late == 1)) continue;
-                int32_t sv = graph_find(lg, elem_id(p, of)), lv = c->nlv[i];
-                if (sv == NONE) continue;
-                int32_t le = dg_edge(lg, no->left ? lv : sv, no->left ? sv : lv, (Str){});
-                if (le == NONE) return MMD_ERR_NOMEM;
-                lg->estroke[le] = ST_DOTTED;
+    for (unsigned late = 0; late < 2; late++) {
+        size_t bk = 2 * si + late;
+        size_t ni = c->nboff[bk], nend = c->nboff[bk + 1];
+        for (size_t ei = c->eboff[bk]; ei < c->eboff[bk + 1]; ei++) {
+            size_t e = (size_t)c->ebuck[ei];
+            while (ni < nend && p->notes.v[c->nbuck[ni]].at <= e) {
+                mmd_status st = note_edge(c, s, (size_t)c->nbuck[ni++]);
+                if (st) return st;
             }
-            if (e == g->ne) break;
             const EdgeLoc *L = &c->eloc[e];
-            bool comp = p->kind.v[g->efrom[e]] == SK_COMPOSITE || p->kind.v[g->eto[e]] == SK_COMPOSITE;
-            if (L->scope != cl || comp != (late == 1)) continue;
             int32_t la = graph_find(lg, elem_id(p, L->ra)), lb = graph_find(lg, elem_id(p, L->rb));
             if (la != NONE && lb != NONE && dg_edge(lg, la, lb, g->elabel[e]) == NONE) return MMD_ERR_NOMEM;
         }
+        while (ni < nend) {
+            mmd_status st = note_edge(c, s, (size_t)c->nbuck[ni++]);
+            if (st) return st;
+        }
+    }
     return MMD_OK;
 }
 
@@ -635,10 +653,10 @@ static void translate(Graph lg[static 1], double dx, double dy) {
     for (size_t e = 0; e < lg->ne; e++) lg->elx[e] += dx, lg->ely[e] += dy;
 }
 
-static void place(Ctx c[static 1], int32_t cl, double ox, double oy, unsigned depth) {
+static mmd_status place(Ctx c[static 1], int32_t cl, double ox, double oy, unsigned depth) {
     StP *p = c->p;
     Scope *s = &c->sc[sc_ix(cl)];
-    if (depth > 200) return;
+    if (depth > 2 * ST_MAX_DEPTH) return sfail(p, 0, "states nested too deeply");
     Graph *lg = &s->lg;
     translate(lg, ox, oy);
     for (size_t ls = 0; ls < lg->ns; ls++) {
@@ -656,8 +674,10 @@ static void place(Ctx c[static 1], int32_t cl, double ox, double oy, unsigned de
         double h = c->ch[r];
         c->cx[r] = x - c->cw[r] / 2, c->cy[r] = y - h / 2;
         const Scope *rs = &c->sc[sc_ix(r)];
-        place(c, r, x - rs->w / 2 - rs->bx0, y - rs->h / 2 - rs->by0, depth + 1);
+        mmd_status pst = place(c, r, x - rs->w / 2 - rs->bx0, y - rs->h / 2 - rs->by0, depth + 1);
+        if (pst) return pst;
     }
+    return MMD_OK;
 }
 
 DIAG_FN(state_render) {
@@ -672,7 +692,6 @@ DIAG_FN(state_render) {
     Graph *g = &p.g;
     if (!g->nn) return diag_fail(err_off, msg, off, "state diagram has no states");
     double lh = fs * 1.5;
-    bool horiz = g->dir == DIR_LR || g->dir == DIR_RL;
     for (size_t v = 0; v < g->nn; v++) {
         double w = 0, h = 0;
         unsigned ln;
@@ -701,7 +720,6 @@ DIAG_FN(state_render) {
         }
         g->nw[v] = w, g->nh[v] = h;
     }
-    (void)horiz;
     size_t S = g->ns, N = g->nn, E = g->ne;
     Ctx c = {.p = &p, .fs = fs};
     c.sc = ANEW(a, Scope, S + 1);
@@ -718,6 +736,7 @@ DIAG_FN(state_render) {
     for (size_t e = 0; e < E; e++) {
         int32_t pa[PATH_MAX_ELEMS], pb[PATH_MAX_ELEMS];
         unsigned na = elem_path(&p, node_elem(&p, g->efrom[e]), pa), nb = elem_path(&p, node_elem(&p, g->eto[e]), pb);
+        if (!na || !nb) return diag_fail(err_off, msg, off, "states nested too deeply");
         unsigned k = 0;
         while (k < na && k < nb && pa[k] == pb[k]) k++;
         c.eloc[e] = (EdgeLoc){.scope = -2, .ra = INT32_MIN, .rb = INT32_MIN};
@@ -737,11 +756,66 @@ DIAG_FN(state_render) {
         }
         c.eloc[e] = (EdgeLoc){.scope = scope, .ra = ra, .rb = rb};
     }
+    /* bucket elements, edges and notes by scope once: build_scope then walks only its own */
+    size_t nall = N + p.notes.n, nbk = 2 * (S + 1);
+    c.eslot = ANEW(a, Slot, nall + 1);
+    c.eoff = ANEW(a, size_t, S + 2);
+    c.ebuck = ANEW(a, int32_t, E + 1);
+    c.eboff = ANEW(a, size_t, nbk + 1);
+    c.nbuck = ANEW(a, int32_t, p.notes.n + 1);
+    c.nboff = ANEW(a, size_t, nbk + 1);
+    size_t *cur = ANEW(a, size_t, nbk + 1);
+    if (!c.eslot || !c.eoff || !c.ebuck || !c.eboff || !c.nbuck || !c.nboff || !cur) return MMD_ERR_NOMEM;
+    for (size_t r = 0; r <= S + 1; r++) c.eoff[r] = 0;
+    size_t seqn = 0;
+    for (size_t v = 0; v < N; v++) {
+        int32_t e = node_elem(&p, (int32_t)v);
+        uint32_t si = (uint32_t)sc_ix(sc_at(&p, elem_parent(&p, e)));
+        c.eslot[seqn] = (Slot){.scope = si, .key = (uint64_t)p.ord.v[v] << 32 | seqn, .el = e};
+        c.eoff[si + 1]++;
+        seqn++;
+    }
+    for (size_t i = 0; i < p.notes.n; i++) {
+        int32_t e = node_elem(&p, p.notes.v[i].v);
+        uint32_t si = (uint32_t)sc_ix(sc_at(&p, elem_parent(&p, e)));
+        c.eslot[seqn] = (Slot){.scope = si, .key = (uint64_t)p.notes.v[i].ord << 32 | seqn, .el = NOTE_EL0 + (int32_t)i};
+        c.eoff[si + 1]++;
+        seqn++;
+    }
+    for (size_t r = 0; r <= S; r++) c.eoff[r + 1] += c.eoff[r];
+    if (!sort_stable(c.eslot, nall, sizeof *c.eslot, slot_cmp)) return MMD_ERR_NOMEM;
+    for (size_t r = 0; r <= nbk; r++) c.eboff[r] = c.nboff[r] = 0;
+    for (size_t e = 0; e < E; e++) {
+        int32_t sc = c.eloc[e].scope;
+        if (sc == -2) continue;
+        bool comp = p.kind.v[g->efrom[e]] == SK_COMPOSITE || p.kind.v[g->eto[e]] == SK_COMPOSITE;
+        c.eboff[2 * (size_t)sc_ix(sc) + (comp ? 1 : 0) + 1]++;
+    }
+    for (size_t r = 0; r < nbk; r++) c.eboff[r + 1] += c.eboff[r];
+    for (size_t r = 0; r < nbk; r++) cur[r] = c.eboff[r];
+    for (size_t e = 0; e < E; e++) {
+        int32_t sc = c.eloc[e].scope;
+        if (sc == -2) continue;
+        bool comp = p.kind.v[g->efrom[e]] == SK_COMPOSITE || p.kind.v[g->eto[e]] == SK_COMPOSITE;
+        c.ebuck[cur[2 * (size_t)sc_ix(sc) + (comp ? 1 : 0)]++] = (int32_t)e;
+    }
+    for (size_t i = 0; i < p.notes.n; i++) {
+        int32_t of = node_elem(&p, p.notes.v[i].v);
+        size_t bk = 2 * (size_t)sc_ix(sc_at(&p, elem_parent(&p, of))) + (of < 0 ? 1 : 0);
+        c.nboff[bk + 1]++;
+    }
+    for (size_t r = 0; r < nbk; r++) c.nboff[r + 1] += c.nboff[r];
+    for (size_t r = 0; r < nbk; r++) cur[r] = c.nboff[r];
+    for (size_t i = 0; i < p.notes.n; i++) {
+        int32_t of = node_elem(&p, p.notes.v[i].v);
+        size_t bk = 2 * (size_t)sc_ix(sc_at(&p, elem_parent(&p, of))) + (of < 0 ? 1 : 0);
+        c.nbuck[cur[bk]++] = (int32_t)i;
+    }
     double *nx = ANEW(a, double, p.notes.n + 1), *ny = ANEW(a, double, p.notes.n + 1),
            *nw = ANEW(a, double, p.notes.n + 1), *nh = ANEW(a, double, p.notes.n + 1);
     c.ntx = ANEW(a, double, p.notes.n + 1), c.nty = ANEW(a, double, p.notes.n + 1);
-    c.ntw = nw, c.nth = nh, c.nlv = ANEW(a, int32_t, p.notes.n + 1), c.slot = ANEW(a, Slot, N + p.notes.n + 1);
-    if (!nx || !ny || !nw || !nh || !c.ntx || !c.nty || !c.nlv || !c.slot) return MMD_ERR_NOMEM;
+    c.ntw = nw, c.nth = nh, c.nlv = ANEW(a, int32_t, p.notes.n + 1);
+    if (!nx || !ny || !nw || !nh || !c.ntx || !c.nty || !c.nlv) return MMD_ERR_NOMEM;
     double wrapw = dcfg_num("state.wrappingWidth", 120); /* mermaid 12: state.wrappingWidth = 120 */
     if (wrapw <= 0) wrapw = 120;
     for (size_t i = 0; i < p.notes.n; i++) {
@@ -764,7 +838,7 @@ DIAG_FN(state_render) {
         for (size_t r = 0; r < S; r++)
             if (sdep[r] == d && !p.ext[r] && (st = layout_scope(&c, (int32_t)r))) return st;
     if ((st = layout_scope(&c, NONE))) return st;
-    place(&c, NONE, 0, 0, 0);
+    if ((st = place(&c, NONE, 0, 0, 0))) return st;
 
     BBox bb = BB_EMPTY;
     for (size_t r = 0; r <= S; r++) if (c.sc[r].lg.nn) { BBox b2 = dg_bbox(&c.sc[r].lg); bb_add(&bb, b2.x0, b2.y0, b2.x1, b2.y1); }
@@ -842,7 +916,7 @@ DIAG_FN(state_render) {
             buf_lit(out, "<rect class=\"st\" x=\""); buf_num(out, x - w / 2); buf_lit(out, "\" y=\""); buf_num(out, y - h / 2);
             buf_lit(out, "\" width=\""); buf_num(out, w); buf_lit(out, "\" height=\""); buf_num(out, h);
             buf_lit(out, "\" rx=\"5\"");
-            if (g->nclass[v].n) css_attr(out, &p, g->nclass[v]);
+            if (g->nclass[v].n) css_attr(out, g, g->nclass[v]);
             buf_lit(out, "/>");
             if (p.desc.v[v].n) {
                 unsigned ln = 0, dl = 0;
