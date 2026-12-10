@@ -373,8 +373,8 @@ static void nest_dfs(Ctx c[static 1], uint32_t x) {
         uint32_t ch = in->kid[k];
         nest_dfs(c, ch);
         bool chc = ch >= in->N && c->bt[ch - in->N] >= 0;
+        if (!chc && ch >= in->N) continue; /* empty sub-cluster: not ranked (rn[] has no entry for it) */
         int32_t ct = chc ? c->bt[ch - in->N] : c->rn[ch], cb = chc ? c->bb[ch - in->N] : c->rn[ch];
-        if (!chc && ch >= in->N) continue; /* empty sub-cluster: not ranked */
         int32_t w = chc ? c->weight : 2 * c->weight;
         int32_t ml = ct != cb ? 1 : c->height - c->depth[x] + 1;
         nb_edge(b, top, ct, w, ml);
