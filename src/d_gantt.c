@@ -19,15 +19,36 @@ typedef struct Task {
     uint8_t tags, state; /* state: 0 unresolved, 1 in progress, 2 done */
 } Task;
 typedef struct GCtx {
-    Arena *a;
     Task *t;
     size_t nt;
     Str fmt;
     bool ex_weekends, inclusive, fri_weekend;
+    uint8_t exwd; /* excluded weekday mask, bit 0 = sunday */
+    int err; /* 0 none, 1 cyclic dependency, 2 time out of range */
+    size_t errtask;
     VEC(double) exdays; /* excluded day numbers */
 } GCtx;
 
 constexpr double DAY = 86400000.0;
+/* user times are bounded to +/-1e15 ms (~31700 years from the epoch) so every
+ * (int64_t) cast below stays defined and no tick/month loop can spin */
+constexpr double TLIM = 1e15;
+static bool sane_t(double t) { return isfinite(t) && fabs(t) <= TLIM; }
+static bool eq_ci(Str a, const char *b) {
+    size_t n = strlen(b);
+    if (a.n != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        char ch = a.p[i];
+        if ((unsigned)(ch - 'A') <= 25u) ch += 32;
+        if (ch != b[i]) return false;
+    }
+    return true;
+}
+static int wd_index(Str s) {
+    static const char *const WD[] = {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
+    for (int k = 0; k < 7; k++) if (eq_ci(s, WD[k])) return k;
+    return -1;
+}
 
 static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
     y -= m <= 2;
@@ -96,35 +117,40 @@ static bool parse_date(Str fmt, Str s, double out[static 1]) {
         case 5: se = (unsigned)v; break;
         case 6: ms = (unsigned)v; break;
         case 7: y = 2000 + (int64_t)v - (v > 68 ? 100 : 0); break;
-        case 8: *out = (neg ? -1.0 : 1.0) * (double)v * 1000; return j == s.n;
-        case 9: *out = (neg ? -1.0 : 1.0) * (double)v; return j == s.n;
+        case 8: { double r = (neg ? -1.0 : 1.0) * (double)v * 1000; if (!sane_t(r)) return false; *out = r; return j == s.n; }
+        case 9: { double r = (neg ? -1.0 : 1.0) * (double)v; if (!sane_t(r)) return false; *out = r; return j == s.n; }
         }
     }
     if (j != s.n || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || se > 60) return false;
     *out = (double)days_from_civil(y, mo, d) * DAY + ((h * 60.0 + mi) * 60 + se) * 1000 + ms - tz;
-    return true;
+    return sane_t(*out);
 }
 
-static double add_months(double t, double n) {
+static bool add_months(double t, double n, double out[static 1]) {
+    if (!sane_t(t) || !isfinite(n) || fabs(trunc(n)) > 1e6) return false;
     int64_t z = (int64_t)floor(t / DAY), y;
     unsigned m, d;
     civil_from_days(z, &y, &m, &d);
-    int64_t mm = y * 12 + (m - 1) + (int64_t)n;
+    int64_t mm = y * 12 + (m - 1) + (int64_t)trunc(n);
     y = mm >= 0 ? mm / 12 : (mm - 11) / 12;
     m = (unsigned)(mm - y * 12) + 1;
     static const unsigned ML[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     unsigned lim = ML[m - 1] + (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0));
     if (d > lim) d = lim;
-    return (double)days_from_civil(y, m, d) * DAY + (t - (double)z * DAY);
+    double r = (double)days_from_civil(y, m, d) * DAY + (t - (double)z * DAY);
+    if (!sane_t(r)) return false;
+    *out = r;
+    return true;
 }
 
-/* "3d", "1.5h", "2w", "1M", "1y", "500ms" -> adds to t; false when not a duration */
-[[nodiscard]] static bool add_duration(Str s, double t, double out[static 1]) {
+/* "3d", "1.5h", "2w", "1M", "1y", "500ms" -> adds to t; 1 ok, 0 not a duration, -1 out of range */
+[[nodiscard]] static int add_duration(Str s, double t, double out[static 1]) {
     s = str_trim(s);
     size_t i = 0;
     while (i < s.n && ((unsigned)(s.p[i] - '0') < 10u || s.p[i] == '.')) i++;
     double v;
-    if (!i || !dg_parse_num((Str){.p = s.p, .n = i}, &v)) return false;
+    if (!i || !dg_parse_num((Str){.p = s.p, .n = i}, &v)) return 0;
+    if (!isfinite(v)) return -1;
     Str u = (Str){.p = s.p + i, .n = s.n - i};
     double unit;
     if (str_eq(u, S("ms"))) unit = 1;
@@ -133,24 +159,32 @@ static double add_months(double t, double n) {
     else if (str_eq(u, S("h"))) unit = 3600000;
     else if (str_eq(u, S("d"))) unit = DAY;
     else if (str_eq(u, S("w"))) unit = 7 * DAY;
-    else if (str_eq(u, S("M"))) { *out = add_months(t, v); return true; }
-    else if (str_eq(u, S("y"))) { *out = add_months(t, v * 12); return true; }
-    else return false;
-    *out = t + v * unit;
-    return true;
+    else if (str_eq(u, S("M"))) return add_months(t, v, out) ? 1 : -1;
+    else if (str_eq(u, S("y"))) return add_months(t, v * 12, out) ? 1 : -1;
+    else return 0;
+    double r = t + v * unit;
+    if (!sane_t(t) || !sane_t(r)) return -1;
+    *out = r;
+    return 1;
+}
+/* mermaid's fallback for an after/until naming no known task: today at 00:00 */
+static double today0(void) {
+    double now = (double)time(nullptr) * 1000;
+    const char *env = getenv("MMD_TODAY");
+    if (env) parse_date(S("YYYY-MM-DD"), (Str){.p = env, .n = strlen(env)}, &now);
+    return floor(now / DAY) * DAY;
 }
 
 static bool excluded(const GCtx c[static 1], double day) {
-    if (c->ex_weekends) {
-        int64_t wd = ((int64_t)day % 7 + 7 + 4) % 7; /* 1970-01-01 was a Thursday (4) */
-        if (c->fri_weekend ? (wd == 5 || wd == 6) : (wd == 0 || wd == 6)) return true;
-    }
+    int64_t wd = ((int64_t)day % 7 + 7 + 4) % 7; /* 1970-01-01 was a Thursday (4) */
+    if (c->exwd & (uint8_t)(1u << wd)) return true;
+    if (c->ex_weekends && (c->fri_weekend ? (wd == 5 || wd == 6) : (wd == 0 || wd == 6))) return true;
     for (size_t i = 0; i < c->exdays.n; i++) if (c->exdays.v[i] == day) return true;
     return false;
 }
 /* mermaid pushes the end of a task forward by the excluded days inside it */
 static double fix_excludes(const GCtx c[static 1], double t0, double t1) {
-    if (!c->ex_weekends && !c->exdays.n) return t1;
+    if (!c->ex_weekends && !c->exwd && !c->exdays.n) return t1;
     double d = floor(t0 / DAY);
     for (int guard = 0; d * DAY < t1 && guard < 100000; d++, guard++)
         if (excluded(c, d)) t1 += DAY;
@@ -162,41 +196,63 @@ static Task *find_id(const GCtx c[static 1], Str id) {
     return nullptr;
 }
 static bool resolve(GCtx c[static 1], size_t i);
-/* "after a b": latest end; "until a": earliest start */
-static bool ref_time(GCtx c[static 1], Str list, bool want_end, double out[static 1]) {
+/* "after a b": latest end; "until a": earliest start. 1 resolved, 0 no known
+ * id (unknown ids are skipped, as mermaid's ganttDb does), -1 failure propagated */
+static int ref_time(GCtx c[static 1], Str list, bool want_end, double out[static 1]) {
     bool any = false;
     double best = want_end ? -1e300 : 1e300;
     for (Str w = dg_word(&list); w.n; w = dg_word(&list)) {
         Task *r = find_id(c, w);
-        if (!r || !resolve(c, (size_t)(r - c->t))) continue;
+        if (!r) continue;
+        if (!resolve(c, (size_t)(r - c->t))) return -1;
         double v = want_end ? r->t1 : r->t0;
         if (want_end ? v > best : v < best) best = v;
         any = true;
     }
     if (any) *out = best;
-    return any;
+    return any ? 1 : 0;
 }
+[[nodiscard]] static bool bad_time(GCtx c[static 1], size_t i) { c->err = 2, c->errtask = i; return false; }
 [[nodiscard]] static bool resolve(GCtx c[static 1], size_t i) {
     Task *t = &c->t[i];
     if (t->state == 2) return true;
-    if (t->state == 1) return false; /* cycle */
+    if (t->state == 1) { c->err = 1, c->errtask = i; return false; } /* cycle */
     t->state = 1;
     double t0 = 0, t1;
     Str st = t->start;
     if (!st.n) {
-        if (i == 0 || !resolve(c, i - 1)) t0 = (double)days_from_civil(2026, 1, 1) * DAY; /* no anchor: arbitrary */
+        if (i == 0) t0 = (double)days_from_civil(2026, 1, 1) * DAY; /* no anchor: arbitrary */
+        else if (!resolve(c, i - 1)) return false;
         else t0 = c->t[i - 1].t1;
     } else if (str_starts(st, S("after "))) {
-        if (!ref_time(c, (Str){.p = st.p + 6, .n = st.n - 6}, true, &t0)) t0 = 0;
-    } else if (!parse_date(c->fmt, st, &t0) && !add_duration(st, i ? c->t[i - 1].t1 : 0, &t0)) t0 = 0;
+        int r = ref_time(c, (Str){.p = st.p + 6, .n = st.n - 6}, true, &t0);
+        if (r < 0) return false;
+        if (!r) t0 = today0();
+    } else if (!parse_date(c->fmt, st, &t0)) {
+        double base = 0;
+        if (i) {
+            if (!resolve(c, i - 1)) return false;
+            base = c->t[i - 1].t1;
+        }
+        int r = add_duration(st, base, &t0);
+        if (r < 0) return bad_time(c, i);
+        if (!r) t0 = 0;
+    }
     Str en = t->end;
     if (str_starts(en, S("until "))) {
-        if (!ref_time(c, (Str){.p = en.p + 6, .n = en.n - 6}, false, &t1)) t1 = t0;
-    } else if (add_duration(en, t0, &t1)) t1 = fix_excludes(c, t0, t1);
-    else if (parse_date(c->fmt, en, &t1)) { if (c->inclusive) t1 += DAY; }
-    else t1 = t0 + DAY;
+        int r = ref_time(c, (Str){.p = en.p + 6, .n = en.n - 6}, false, &t1);
+        if (r < 0) return false;
+        if (!r) t1 = today0();
+    } else {
+        int r = add_duration(en, t0, &t1);
+        if (r < 0) return bad_time(c, i);
+        if (r) t1 = fix_excludes(c, t0, t1);
+        else if (parse_date(c->fmt, en, &t1)) { if (c->inclusive) t1 += DAY; }
+        else t1 = t0 + DAY;
+    }
     if (t->tags & (T_MILE | T_VERT)) t1 = t0;
     if (t1 < t0) t1 = t0;
+    if (!sane_t(t0) || !sane_t(t1)) return bad_time(c, i);
     t->t0 = t0, t->t1 = t1, t->state = 2;
     return true;
 }
@@ -256,12 +312,59 @@ constexpr char CSS[] =
     "#mermaid .done+.tin,#mermaid .tin.dk{fill:#000;}#mermaid .today{stroke:red;stroke-width:2px;fill:none;}"
     "#mermaid .vert{stroke:navy;stroke-width:4px;}#mermaid .vtx{fill:navy;font-size:11px;}#mermaid .ttl{font-size:18px;}";
 
+enum : int { TU_MS, TU_SEC, TU_MIN, TU_HOUR, TU_DAY, TU_WEEK, TU_MONTH };
+static int64_t gt_fdiv(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+static int64_t gt_pmod(int64_t a, int64_t b) { int64_t r = a % b; return r < 0 ? r + b : r; }
+static int64_t gt_ceil_to(int64_t tm, int64_t unit) { int64_t q = gt_fdiv(tm, unit); return tm - q * unit ? q + 1 : q; }
+/* first d3 interval.every(k) boundary at or after t: the boundary field
+ * (ms/second/minute/hour of its parent, day of month, week count from the
+ * week containing the epoch, month index) must be a multiple of k */
+static double tick_align(double t, int unit, int64_t k, int week_start) {
+    int64_t tm = (int64_t)ceil(t);
+    if (unit == TU_MONTH) {
+        int64_t z = gt_fdiv(tm, (int64_t)DAY), y;
+        unsigned mo, d;
+        civil_from_days(z, &y, &mo, &d);
+        int64_t mm = y * 12 + (mo - 1) + (d != 1 || tm != z * (int64_t)DAY);
+        mm += (k - gt_pmod(mm, k)) % k;
+        int64_t yy = mm >= 0 ? mm / 12 : (mm - 11) / 12;
+        return (double)days_from_civil(yy, (unsigned)(mm - yy * 12) + 1, 1) * DAY;
+    }
+    if (unit == TU_DAY || unit == TU_WEEK) {
+        int64_t z = gt_ceil_to(tm, (int64_t)DAY);
+        if (unit == TU_WEEK) {
+            int64_t wd = gt_pmod(z, 7) + 4; /* weekday of day z, 0 = sunday */
+            if (wd >= 7) wd -= 7;
+            z += (week_start - wd + 7) % 7;
+            int64_t anchor = -((4 - week_start + 7) % 7); /* that weekday on/before the epoch */
+            z += ((k - gt_pmod(gt_fdiv(z - anchor, 7), k)) % k) * 7;
+            return (double)z * DAY;
+        }
+        int64_t y0, y1;
+        unsigned m0, d0, m1, d1;
+        civil_from_days(z, &y0, &m0, &d0);
+        int64_t z1 = z + (k - (d0 - 1) % k) % k;
+        civil_from_days(z1, &y1, &m1, &d1);
+        if (y1 != y0 || m1 != m0) z1 = days_from_civil(y1, m1, 1); /* day intervals restart monthly */
+        return (double)z1 * DAY;
+    }
+    static const int64_t UMS[] = {1, 1000, 60000, 3600000};
+    static const int64_t PARENT[] = {1000, 60, 60, 24};
+    int64_t u = gt_ceil_to(tm, UMS[unit]) * UMS[unit], u0 = u;
+    int64_t f = gt_pmod(gt_fdiv(u, UMS[unit]), PARENT[unit]);
+    if (gt_pmod(f, k)) {
+        u += (k - gt_pmod(f, k)) * UMS[unit];
+        if (gt_pmod(gt_pmod(gt_fdiv(u, UMS[unit]), PARENT[unit]), k)) u = gt_ceil_to(u0, UMS[unit] * PARENT[unit]) * UMS[unit] * PARENT[unit];
+    }
+    return (double)u;
+}
+
 DIAG_FN(gantt_render) {
     LineIt it = {.s = src, .n = n, .i = off};
     Str line;
     size_t lo;
     if (!dg_next_line(&it, &line, &lo)) return diag_fail(err_off, msg, off, "empty gantt");
-    GCtx c = {.a = a, .fmt = S("YYYY-MM-DD")};
+    GCtx c = {.fmt = S("YYYY-MM-DD")};
     Str axis = S("%Y-%m-%d"), tick = {}, today_style = {};
     bool compact = str_starts(dcfg_get_str(S("gantt.displayMode")), S("compact")) || str_starts(dcfg_get_str(S("displayMode")), S("compact"));
     { /* config defaults; in-diagram axisFormat/tickInterval lines override */
@@ -282,15 +385,12 @@ DIAG_FN(gantt_render) {
         if (str_eq(w, S("tickInterval"))) { tick = rest; continue; }
         if (str_eq(w, S("inclusiveEndDates"))) { c.inclusive = true; continue; }
         if (str_eq(w, S("excludes"))) {
-            for (Str e = rest; e.n;) {
-                const char *cm = memchr(e.p, ',', e.n);
-                size_t k = cm ? (size_t)(cm - e.p) : e.n;
-                Str x = str_trim((Str){.p = e.p, .n = k});
-                e = cm ? (Str){.p = cm + 1, .n = e.n - k - 1} : (Str){};
+            for (Str e = rest, x; str_next_item(&e, ',', &x);) {
                 for (Str ww = x; ww.n;) {
                     Str y = dg_word(&ww);
                     if (!y.n) break;
-                    if (str_eq(y, S("weekends"))) c.ex_weekends = true;
+                    if (eq_ci(y, "weekends")) c.ex_weekends = true;
+                    else if (wd_index(y) >= 0) c.exwd |= (uint8_t)(1u << wd_index(y));
                     else if (!VEC_PUSH(a, &exraw, y)) return MMD_ERR_NOMEM;
                 }
             }
@@ -317,7 +417,7 @@ DIAG_FN(gantt_render) {
             compact = str_starts(v, S("compact"));
             continue;
         }
-        if (str_eq(w, S("click")) || str_starts(w, S("acc"))) continue;
+        if (str_eq(w, S("click"))) continue;
         if (str_eq(w, S("section"))) { if (!VEC_PUSH(a, &secs, rest)) return MMD_ERR_NOMEM; continue; }
         const char *col = memchr(line.p, ':', line.n);
         if (!col) return diag_fail(err_off, msg, lo, "expected 'task name : spec'");
@@ -348,8 +448,10 @@ DIAG_FN(gantt_render) {
     }
     if (!tv.n) { /* mermaid draws an empty 784x100 canvas (title only) */
         if (!buf_reserve(out, 2048 + title.n)) return MMD_ERR_NOMEM;
-        DG_HEAD(out, ((BBox){0, 0, 776, 92}), 4, "gantt", CSS);
-        if (title.n) dg_text(out, title, 18, 388, 21, "middle", "title");
+        BBox bb = {0, 0, 776, 92};
+        if (title.n) { BBox tb = dg_tbox(title, 18, 27, 388, 21, true, "middle", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
+        DG_HEAD(out, bb, 4, "gantt", CSS);
+        if (title.n) dg_text(out, title, 18, 388, 21, "middle", "ttl");
         buf_lit(out, "</svg>\n");
         return MMD_OK;
     }
@@ -360,7 +462,9 @@ DIAG_FN(gantt_render) {
     }
     c.t = tv.v, c.nt = tv.n;
     for (size_t i = 0; i < tv.n; i++)
-        if (!resolve(&c, i)) return diag_fail(err_off, msg, (size_t)(tv.v[i].name.p - src), "cyclic task dependency");
+        if (!resolve(&c, i))
+            return diag_fail(err_off, msg, (size_t)(tv.v[c.errtask].name.p - src),
+                             c.err == 2 ? "task time out of range" : "cyclic task dependency");
     double lo_t = 1e300, hi_t = -1e300;
     for (size_t i = 0; i < tv.n; i++) {
         if (tv.v[i].t0 < lo_t) lo_t = tv.v[i].t0;
@@ -404,33 +508,32 @@ DIAG_FN(gantt_render) {
                                    3 * 3600000.0, 6 * 3600000.0, 12 * 3600000.0, DAY, 2 * DAY, 7 * DAY};
     double step = 7 * DAY;
     bool months = false;
+    int tunit = TU_WEEK;
+    int64_t tevery = 1;
+    size_t tj = 0;
     if (tick.n) { /* mermaid ignores anything but /^[1-9][0-9]*(millisecond|second|minute|hour|day|week|month)$/ */
         size_t k = 0;
         while (k < tick.n && (unsigned)(tick.p[k] - '0') < 10u) k++;
         Str u = {.p = tick.p + k, .n = tick.n - k};
         static const Str U[] = {S("millisecond"), S("second"), S("minute"), S("hour"), S("day"), S("week"), S("month")};
         bool ok = k && tick.p[0] != '0';
-        size_t j = 0;
-        while (j < countof(U) && !str_eq(u, U[j])) j++;
-        if (!ok || j == countof(U)) tick = (Str){};
+        tj = 0;
+        while (tj < countof(U) && !str_eq(u, U[tj])) tj++;
+        if (!ok || tj == countof(U)) tick = (Str){};
     }
     if (tick.n) {
         Str tk = tick;
         size_t k = 0;
         while (k < tk.n && (unsigned)(tk.p[k] - '0') < 10u) k++;
-        double v;
-        Str u = {.p = tk.p + k, .n = tk.n - k};
-        if (k && dg_parse_num((Str){.p = tk.p, .n = k}, &v) && v > 0) {
-            if (str_eq(u, S("millisecond"))) step = v;
-            else if (str_eq(u, S("second"))) step = v * 1000;
-            else if (str_eq(u, S("minute"))) step = v * 60000;
-            else if (str_eq(u, S("hour"))) step = v * 3600000;
-            else if (str_eq(u, S("day"))) step = v * DAY;
-            else if (str_eq(u, S("week"))) step = v * 7 * DAY;
-            else if (str_eq(u, S("month"))) step = v, months = true;
-        }
-        if (!months && (hi_t - lo_t) / step > 500) step = (hi_t - lo_t) / 500;
-    } else {
+        double v = 0;
+        static const double EST[] = {1, 1000, 60000, 3600000.0, DAY, 7 * DAY, 30 * DAY};
+        bool ok = k && tj < 7 && dg_parse_num((Str){.p = tk.p, .n = k}, &v) && isfinite(v) && v >= 1 && v <= 1e9 && v == floor(v);
+        double est = ok ? v * EST[tj] : 0;
+        /* mermaid skips a custom interval that would generate over 10000 ticks */
+        if (!ok || !(est > 0) || !isfinite(est) || ceil((hi_t - lo_t) / est) > 10000) tick = (Str){};
+        else tunit = (int)tj, tevery = (int64_t)v, months = tj == TU_MONTH, step = tj == TU_MONTH ? v : est;
+    }
+    if (!tick.n) {
         /* d3 tickInterval: target span/10, take the neighbouring interval with the closer ratio */
         double target = (hi_t - lo_t) / 10;
         static const double LONG[] = {30 * DAY, 91 * DAY, 365 * DAY};
@@ -449,44 +552,27 @@ DIAG_FN(gantt_render) {
             } else if (pick >= 30 * DAY) step = pick == 30 * DAY ? 1 : pick == 91 * DAY ? 3 : 12, months = true;
             else step = pick;
         }
-    }
-    /* week ticks start on the configured weekday (mermaid `weekday`, default sunday) */
-    double t_first = lo_t;
-    if (!months && step >= 7 * DAY && fmod(step, 7 * DAY) == 0) {
-        double day = floor(lo_t / DAY);
-        int64_t wd = ((int64_t)day % 7 + 7 + 4) % 7;
-        t_first = (day - (double)((wd - week_start + 7) % 7)) * DAY;
-    } else if (!months && !tick.n && step >= DAY) t_first = ceil(lo_t / DAY - 1e-9) * DAY;
-    else if (!months && !tick.n) t_first = ceil(lo_t / step - 1e-9) * step;
-    double mbase = lo_t;
-    if (months && !tick.n) { /* d3 month/year intervals: first month start >= lo with month % k == 0 */
-        int64_t y; unsigned mo, d;
-        civil_from_days((int64_t)floor(lo_t / DAY), &y, &mo, &d);
-        int64_t mm = y * 12 + (mo - 1) + ((d > 1 || fmod(lo_t, DAY) > 0) ? 1 : 0);
-        int64_t k = (int64_t)step;
-        while (((mm % k) + k) % k) mm++;
-        int64_t yy = mm >= 0 ? mm / 12 : (mm - 11) / 12;
-        mbase = (double)days_from_civil(yy, (unsigned)(mm - yy * 12) + 1, 1) * DAY;
+        if (months) tunit = TU_MONTH, tevery = (int64_t)step;
+        else if (step >= 7 * DAY && fmod(step, 7 * DAY) == 0) tunit = TU_WEEK, tevery = (int64_t)(step / (7 * DAY));
+        else if (step >= DAY) tunit = TU_DAY, tevery = (int64_t)(step / DAY);
+        else if (fmod(step, 3600000) == 0) tunit = TU_HOUR, tevery = (int64_t)(step / 3600000);
+        else if (fmod(step, 60000) == 0) tunit = TU_MIN, tevery = (int64_t)(step / 60000);
+        else if (fmod(step, 1000) == 0) tunit = TU_SEC, tevery = (int64_t)(step / 1000);
+        else tunit = TU_MS, tevery = (int64_t)step;
+        if (tevery < 1) tevery = 1;
     }
     /* width: mermaid-cli renders into an 800px page with an 8px body margin, so the container is 784px wide */
     char lab[96];
     double W = 784, maxlab = 0;
     { Str uw = dcfg_get_str(S("gantt.useWidth")); double v; if (uw.n && dg_parse_num(uw, &v) && v >= 100 && v <= 20000) W = v; }
-    /* tick times; d3 day intervals restart at each month (... Jan 29, Jan 31, Feb 01) */
+    /* tick times: aligned to the interval's boundaries (d3 interval.every) */
     double TK[600];
     size_t ntk = 0;
-    bool dom = !months && !tick.n && step >= DAY && step < 7 * DAY;
-    for (int k = 0; ntk < countof(TK) && k < 6000; k++) {
-        double t;
-        if (dom) {
-            t = t_first + DAY * k;
-            int64_t y; unsigned mo, d;
-            civil_from_days((int64_t)floor(t / DAY), &y, &mo, &d);
-            if (t > hi_t + 1e-6) break;
-            if ((d - 1) % (unsigned)(step / DAY)) continue;
-        } else t = months ? add_months(mbase, step * k) : t_first + step * k;
-        if (t > hi_t + 1e-6) break;
+    for (double t = tick_align(lo_t, tunit, tevery, week_start); ntk < countof(TK) && t <= hi_t + 1e-6 && sane_t(t);) {
         TK[ntk++] = t;
+        double nt = tick_align(t + 1, tunit, tevery, week_start);
+        if (!(nt > t)) break;
+        t = nt;
     }
     for (size_t k = 0; k < ntk; k++) {
         double t = TK[k];
@@ -495,6 +581,8 @@ DIAG_FN(gantt_render) {
     }
     double plot = W - left - 75, sc = plot / (hi_t - lo_t);
     BBox bb = {0, 0, W, nrows * (BH + GAP) + 2 * TOP}; /* ganttRenderer: viewBox 0 0 w (tasks*(barHeight+barGap) + 2*topPadding) */
+    const double tiy = dcfg_bool("gantt.topAxis", false) ? fmax(fmin(25, TOP - 32), 16) : 25;
+    if (title.n) { BBox tb = dg_tbox(title, 18, 27, W / 2, tiy, true, "middle", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
     if (!buf_reserve(out, 4096 + tv.n * 700)) return MMD_ERR_NOMEM;
     DG_HEAD(out, bb, 0, "gantt", CSS);
     /* section stripes */
@@ -510,7 +598,7 @@ DIAG_FN(gantt_render) {
         i = j;
     }
     /* excluded days (mermaid shades runs of excluded days in #eee) */
-    if (c.ex_weekends || c.exdays.n) {
+    if (c.ex_weekends || c.exwd || c.exdays.n) {
         double d0 = floor(lo_t / DAY), d1 = ceil(hi_t / DAY), gb = TOP + nrows * (BH + GAP) - 2;
         for (double d = d0; d < d1 && d - d0 < 4000;) {
             if (!excluded(&c, d)) { d++; continue; }
@@ -580,7 +668,7 @@ DIAG_FN(gantt_render) {
         }
     }
     /* top axis tick labels sit at TOP-12: keep the title's descenders clear of them */
-    if (title.n) dg_text(out, title, 18, W / 2, dcfg_bool("gantt.topAxis", false) ? fmax(fmin(25, TOP - 32), 16) : 25, "middle", "ttl");
+    if (title.n) dg_text(out, title, 18, W / 2, tiy, "middle", "ttl");
     buf_lit(out, "</svg>\n");
     return out->oom ? MMD_ERR_NOMEM : MMD_OK;
 }
