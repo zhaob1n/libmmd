@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "diagrams.h"
+#include "sort.h"
 #include "graph.h"
 
 constexpr double SW_TITLE = 32; /* drawn title rect (layout band is 36) */
@@ -34,7 +35,7 @@ static double route_cost(const Graph g[static 1], bool horiz, int32_t f, int32_t
         double u0 = fmin(Q[2 * k], Q[2 * k + 2]), u1 = fmax(Q[2 * k], Q[2 * k + 2]);
         double w0 = fmin(Q[2 * k + 1], Q[2 * k + 3]), w1 = fmax(Q[2 * k + 1], Q[2 * k + 3]);
         for (size_t v = 0; v < g->nn; v++) {
-            if ((int32_t)v == f || (int32_t)v == t || g->nw[v] <= 0) continue;
+            if ((int32_t)v == f || (int32_t)v == t || g->nw[v] <= 0 || (g->nflags && (g->nflags[v] & NF_HIDDEN))) continue;
             double nu = horiz ? g->nx[v] : g->ny[v], nw = horiz ? g->ny[v] : g->nx[v];
             double hm = (horiz ? g->nw[v] : g->nh[v]) / 2 + 2, hc = (horiz ? g->nh[v] : g->nw[v]) / 2 + 2;
             if (u1 > nu - hm && u0 < nu + hm && w1 > nw - hc && w0 < nw + hc) c += 100;
@@ -65,40 +66,30 @@ static int32_t top_lane(const Graph g[static 1], int32_t s) {
     return s;
 }
 
-/* mermaid's String.localeCompare, approximated: case-insensitive first, then lower before upper */
-static int key_cmp(Str a, Str b) {
-    size_t n = a.n < b.n ? a.n : b.n;
+/* mermaid's String.localeCompare, approximated: case-insensitive first, then lower before upper
+ * at the first position where the case differs, then the index itself. Records carry the key:
+ * sort_stable's comparator takes no context argument. */
+typedef struct IdxKey { Str key; int32_t idx; } IdxKey;
+static int idx_key_cmp(const void *x, const void *y) {
+    const IdxKey *a = x, *b = y;
+    size_t n = a->key.n < b->key.n ? a->key.n : b->key.n;
     for (size_t i = 0; i < n; i++) {
-        int x = ascii_lower(a.p[i]), y = ascii_lower(b.p[i]);
-        if (x != y) return x - y;
+        int lo = ascii_lower(a->key.p[i]), hi = ascii_lower(b->key.p[i]);
+        if (lo != hi) return lo - hi;
     }
-    if (a.n != b.n) return a.n < b.n ? -1 : 1;
+    if (a->key.n != b->key.n) return a->key.n < b->key.n ? -1 : 1;
     for (size_t i = 0; i < n; i++)
-        if (a.p[i] != b.p[i]) return (unsigned)(a.p[i] - 'a') < 26u ? -1 : 1;
-    return 0;
+        if (a->key.p[i] != b->key.p[i]) return (unsigned)(a->key.p[i] - 'a') < 26u ? -1 : 1;
+    return (a->idx > b->idx) - (a->idx < b->idx);
 }
-
-static int idx_cmp(const void *x, const void *y, void *keys) {
-    int32_t i = *(const int32_t *)x, j = *(const int32_t *)y;
-    const Str *k = keys;
-    int c = key_cmp(k[i], k[j]);
-    return c ? c : i - j;
-}
-static void sort_idx(size_t n, int32_t v[static n], const Str *keys) { /* n >= 1 */
-    if (n == 1) return;
-    qsort_r(v, n, sizeof *v, idx_cmp, (void *)keys);
-}
-
-static Str cat_key(Arena a[static 1], Str p0, Str p1, Str p2, Str p3) {
-    size_t n = 11 + p1.n + 1 + p2.n + 1 + p3.n;
-    char *s = ANEW(a, char, n + 1);
-    if (!s) return (Str){};
-    size_t k = 0;
-    memcpy(s, p0.p, 11), k = 11;
-    memcpy(s + k, p1.p, p1.n), k += p1.n, s[k++] = '-';
-    memcpy(s + k, p2.p, p2.n), k += p2.n, s[k++] = '-';
-    memcpy(s + k, p3.p, p3.n), k += p3.n;
-    return (Str){s, k};
+[[nodiscard]] static bool sort_idx(Arena a[static 1], size_t n, int32_t v[static n], const Str *keys) { /* n >= 1 */
+    if (n == 1) return true;
+    IdxKey *rec = ANEW(a, IdxKey, n);
+    if (!rec) return false;
+    for (size_t i = 0; i < n; i++) rec[i] = (IdxKey){keys[v[i]], v[i]};
+    if (!sort_stable(rec, n, sizeof *rec, idx_key_cmp)) return false;
+    for (size_t i = 0; i < n; i++) v[i] = rec[i].idx;
+    return true;
 }
 
 mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
@@ -130,7 +121,7 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
         if (!g->elabel[e].n) { es[me] = iof[f], ed[me++] = iof[t]; continue; }
         int32_t lf = ilane[iof[f]], lt = ilane[iof[t]];
         inode[m] = -1, ilane[m] = lf != lt ? lt : lf, iw[m] = g->elw[e], ih[m] = g->elh[e];
-        ikey[m] = cat_key(a, S("edge-label-"), g->nid[f], g->nid[t], g->eid[e].n ? g->eid[e] : S("L"));
+        ikey[m] = STR_CAT(a, S("edge-label-"), g->nid[f], S("-"), g->nid[t], S("-"), g->eid[e].n ? g->eid[e] : S("L"));
         if (!ikey[m].p) return MMD_ERR_NOMEM;
         es[me] = iof[f], ed[me++] = (int32_t)m, es[me] = (int32_t)m, ed[me++] = iof[t], m++;
     }
@@ -140,7 +131,7 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
     uint8_t *col = ANEW(a, uint8_t, m + 1);
     if (!off || !adj || !aed || !perm || !pos || !stk || !it || !col) return MMD_ERR_NOMEM;
     for (size_t i = 0; i < m; i++) perm[i] = (int32_t)i;
-    if (m) sort_idx(m, perm, ikey);
+    if (m && !sort_idx(a, m, perm, ikey)) return MMD_ERR_NOMEM;
     for (size_t i = 0; i < m; i++) pos[perm[i]] = (int32_t)i;
     memset(off, 0, (m + 2) * sizeof *off);
     for (size_t k = 0; k < me; k++) off[es[k] + 1]++;
@@ -204,7 +195,7 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
                 }
             }
         }
-        if (horiz && no > gen_start) sort_idx(no - gen_start, order + gen_start, ikey);
+        if (horiz && no > gen_start && !sort_idx(a, no - gen_start, order + gen_start, ikey)) return MMD_ERR_NOMEM;
     }
     for (size_t i = no; i < m; i++) rank[i] = 0; /* unreachable (cannot happen once acyclic) */
     int32_t nr = 1;
@@ -214,9 +205,9 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
     size_t ncell;
     if (ckd_mul(&ncell, NL, (size_t)nr)) return MMD_ERR_NOMEM;
     double *lh = ANEW(a, double, (size_t)nr), *lw = ANEW(a, double, (size_t)nr), *ly = ANEW(a, double, (size_t)nr);
-    double *slice = ANEW(a, double, ncell), *colw = ANEW(a, double, NL), *colc = ANEW(a, double, NL);
+    double *slice = ANEW(a, double, ncell), *colw = ANEW(a, double, NL), *colc = ANEW(a, double, NL), *celltot = ANEW(a, double, ncell);
     int32_t *scnt = ANEW(a, int32_t, ncell);
-    if (!lh || !lw || !ly || !slice || !colw || !colc || !scnt) return MMD_ERR_NOMEM;
+    if (!lh || !lw || !ly || !slice || !colw || !colc || !celltot || !scnt) return MMD_ERR_NOMEM;
     memset(lh, 0, (size_t)nr * sizeof *lh), memset(lw, 0, (size_t)nr * sizeof *lw);
     memset(slice, 0, ncell * sizeof *slice), memset(colw, 0, NL * sizeof *colw);
     memset(scnt, 0, ncell * sizeof *scnt);
@@ -224,7 +215,8 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
     for (size_t i = 0; i < m; i++) {
         size_t c = (size_t)(ilane[i] + 1) * (size_t)nr + (size_t)rank[i];
         lh[rank[i]] = fmax(lh[rank[i]], ih[i]), lw[rank[i]] = fmax(lw[rank[i]], iw[i]);
-        slice[c] += iw[i] + (scnt[c]++ ? ng : 0);
+        double le = horiz ? ih[i] : iw[i]; /* lane-axis extent: ih in LR/RL, where lanes become rows */
+        slice[c] += le + (scnt[c]++ ? ng : 0);
     }
     for (size_t c = 0; c < NL; c++)
         for (int32_t r = 0; r < nr; r++) colw[c] = fmax(colw[c], slice[c * (size_t)nr + (size_t)r]);
@@ -240,14 +232,13 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
         if (horiz && r + 1 < nr) extra = fmax(0, (lw[r] + lw[r + 1]) / 2 - (lh[r] + lh[r + 1]) / 2 - lg);
         yo += lh[r] + lg + extra;
     }
+    memcpy(celltot, slice, ncell * sizeof *slice); /* per-cell totals, already summed above */
     memset(slice, 0, ncell * sizeof *slice);
     for (size_t k = 0; k < no; k++) { /* spread a lane slice around the lane centre, in layering order */
         int32_t i = order[k];
         size_t c = (size_t)(ilane[i] + 1) * (size_t)nr + (size_t)rank[i];
-        double tot = 0;
-        for (size_t j = 0; j < m; j++) if (ilane[j] == ilane[i] && rank[j] == rank[i]) tot += iw[j];
-        tot += ng * (scnt[c] - 1);
-        ix[i] = colc[ilane[i] + 1] - tot / 2 + slice[c] + iw[i] / 2, slice[c] += iw[i] + ng;
+        double le = horiz ? ih[i] : iw[i];
+        ix[i] = colc[ilane[i] + 1] - celltot[c] / 2 + slice[c] + le / 2, slice[c] += le + ng;
         iy[i] = ly[rank[i]];
     }
     /* LR: rotate (layers -> x, scaled by the average aspect ratio; lanes -> y) */
@@ -315,10 +306,24 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
         g->eptn[e] = 0, g->eptoff[e] = (uint32_t)g->pts.n;
         for (int k = 0; k < 10; k++) if (!VEC_PUSH(a, &g->pts, 0.0)) return MMD_ERR_NOMEM;
     }
+    /* an edge to a lane id: route it to that lane's box, as if the hidden ref node were the box */
+    double *bsave = ANEW(a, double, 4 * nn + 1);
+    uint8_t *isbox = ANEW(a, uint8_t, nn + 1);
+    if (!bsave || !isbox) return MMD_ERR_NOMEM;
+    memset(isbox, 0, nn);
+    for (size_t v = 0; v < nn; v++) {
+        if (!(g->nflags[v] & NF_HIDDEN)) continue;
+        int32_t s = graph_find_sg(g, g->nid[v]);
+        if (s < 0 || g->sw[s] <= 0) continue;
+        bsave[4 * v] = g->nx[v], bsave[4 * v + 1] = g->ny[v], bsave[4 * v + 2] = g->nw[v], bsave[4 * v + 3] = g->nh[v];
+        g->nx[v] = g->sx[s] + g->sw[s] / 2, g->ny[v] = g->sy[s] + g->sh[s] / 2, g->nw[v] = g->sw[s], g->nh[v] = g->sh[s];
+        isbox[v] = 1;
+    }
     for (size_t pe = 0; pe < 4 * g->ne; pe++) { /* round 0: straight, 1: L, 2-3: refine all */
         size_t e = pe % g->ne, round = pe / g->ne;
         int32_t f = g->efrom[e], t = g->eto[e];
         if (f == t || f < 0 || t < 0 || (size_t)f >= nn || (size_t)t >= nn) continue;
+        if (((g->nflags[f] & NF_HIDDEN) && !isbox[f]) || ((g->nflags[t] & NF_HIDDEN) && !isbox[t])) continue;
         double fu = horiz ? g->nx[f] : g->ny[f], fw = horiz ? g->ny[f] : g->nx[f];
         double tu = horiz ? g->nx[t] : g->ny[t], tw = horiz ? g->ny[t] : g->nx[t];
         double fm = (horiz ? g->nw[f] : g->nh[f]) / 2, fc = (horiz ? g->nh[f] : g->nw[f]) / 2;
@@ -354,6 +359,8 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
                     if (!oi && !oj) {
                         C[0] = fu, C[1] = fw + sg * fc, C[2] = tu, C[3] = tw - sg * tc;
                         double c = sc = route_cost(g, horiz, f, t, e, 2, C);
+                        if (fabs(C[2] - C[0]) < 0.5 && fabs(C[3] - C[1]) < 0.5) sc += 1000; /* faces touch (adjacent lane boxes): take the loop past instead */
+                        c = sc;
                         if (c < bc) bc = c, bn = 2, memcpy(best, C, sizeof C);
                     }
                     if (sc >= 100 && fabs(o1) < fc - 4 && fabs(o2) < tc - 4) for (int side = -1; side <= 1; side += 2) { /* same rank, blocked: loop past the nodes in between */
@@ -395,6 +402,8 @@ mmd_status swim_layout(Graph *g, Str *keep[static 1]) {
             if (d > bl) bl = d, g->elx[e] = (Q[2 * k] + Q[2 * k + 2]) / 2, g->ely[e] = (Q[2 * k + 1] + Q[2 * k + 3]) / 2;
         }
     }
+    for (size_t v = 0; v < nn; v++)
+        if (isbox[v]) g->nx[v] = bsave[4 * v], g->ny[v] = bsave[4 * v + 1], g->nw[v] = bsave[4 * v + 2], g->nh[v] = bsave[4 * v + 3];
     /* titles are drawn by swim_titles (rotated for row lanes) */
     Str *k = ANEW(a, Str, ns + 1);
     if (!k) return MMD_ERR_NOMEM;
@@ -417,11 +426,9 @@ mmd_status swim_titles(const Graph *g, const Str *keep, Buf b[static 1]) {
         buf_lit(&t, "<text class=\"swimlane-title\" fill=\"#333\" font-size=\"14\" text-anchor=\"middle\" dominant-baseline=\"central\" transform=\"translate(");
         buf_pt(&t, cx, cy); buf_lit(&t, ") rotate(-90)\">");
         buf_xml(&t, keep[s]); buf_lit(&t, "</text>");
-        if (g->sw[s] > 0) {
-            buf_lit(&t, "<line class=\"swimlane-sep\" stroke=\"#9370DB\" stroke-width=\"1\" x1=\""); buf_num(&t, g->sx[s] + SW_TITLE);
-            buf_lit(&t, "\" y1=\""); buf_num(&t, g->sy[s]); buf_lit(&t, "\" x2=\""); buf_num(&t, g->sx[s] + SW_TITLE);
-            buf_lit(&t, "\" y2=\""); buf_num(&t, g->sy[s] + g->sh[s]); buf_lit(&t, "\"/>");
-        }
+        buf_lit(&t, "<line class=\"swimlane-sep\" stroke=\"#9370DB\" stroke-width=\"1\" x1=\""); buf_num(&t, g->sx[s] + SW_TITLE);
+        buf_lit(&t, "\" y1=\""); buf_num(&t, g->sy[s]); buf_lit(&t, "\" x2=\""); buf_num(&t, g->sx[s] + SW_TITLE);
+        buf_lit(&t, "\" y2=\""); buf_num(&t, g->sy[s] + g->sh[s]); buf_lit(&t, "\"/>");
     }
     bool oom = t.oom;
     size_t at = b->n - 6; /* last "</svg>" */
