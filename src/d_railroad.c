@@ -18,7 +18,7 @@ typedef struct RNode {
     uint8_t min; /* repetition: 0 => bypass */
     Str s;
     struct RNode **kid;
-    size_t nk;
+    size_t nk, cap;
     double w, h, up; /* measured */
 } RNode;
 
@@ -134,10 +134,14 @@ static RNode *mk(RP p[static 1], RKind k, Str s) {
     return r;
 }
 [[nodiscard]] static bool add(RP p[static 1], RNode par[static 1], RNode *c) {
-    RNode **nk = ANEW(p->a, RNode *, par->nk + 1);
-    if (!nk) { p->err = "out of memory"; return false; }
-    if (par->nk) memcpy(nk, par->kid, par->nk * sizeof *nk);
-    nk[par->nk++] = c, par->kid = nk;
+    if (par->nk == par->cap) {
+        size_t ncap = par->cap ? 2 * par->cap : 4;
+        RNode **nk = ANEW(p->a, RNode *, ncap);
+        if (!nk) { p->err = "out of memory"; return false; }
+        if (par->nk) memcpy(nk, par->kid, par->nk * sizeof *nk);
+        par->kid = nk, par->cap = ncap;
+    }
+    par->kid[par->nk++] = c;
     return true;
 }
 static RNode *wrap1(RP p[static 1], RKind k, RNode *c, uint8_t min) {
@@ -199,8 +203,8 @@ static RNode *p_primary(RP p[static 1]) {
                     if (is_p(c, S(","))) adv(p, c), c = peek(p);
                     else if (!is_p(c, S(")"))) return fail_at(p, c, "expected ',' or ')'");
                 }
-                if (f == 8) r->nk = 0;
-                if (f == 2) r = wrap1(p, RN_OPT, collapse(r), 0);
+                if (f == 8) r->nk = 0; /* skip(): an empty sequence node, whatever it was given */
+                else if (f == 2) r = wrap1(p, RN_OPT, collapse(r), 0);
                 else if (f == 3 || f == 4) r = wrap1(p, RN_REP, collapse(r), f == 3);
                 else if (!r->nk) return fail_at(p, c, "empty sequence/choice");
             }
@@ -250,16 +254,21 @@ static RNode *p_term(RP p[static 1]) {
     }
     char pre = 0;
     if (p->g == G_PEG && (is_p(t, S("&")) || is_p(t, S("!")))) pre = t.s.p[0], adv(p, t);
+    unsigned base = p->depth; /* postfix/exclusion wrappers below charge against the same guard */
     RNode *r = p_primary(p);
     for (;;) {
         if (!r) return nullptr;
         Tok o = peek(p);
         if (p->g == G_EBNF || p->g == G_PEG) {
-            if (is_p(o, S("?"))) { adv(p, o), r = wrap1(p, RN_OPT, r, 0); continue; }
-            if (is_p(o, S("*"))) { adv(p, o), r = wrap1(p, RN_REP, r, 0); continue; }
-            if (is_p(o, S("+"))) { adv(p, o), r = wrap1(p, RN_REP, r, 1); continue; }
+            if (is_p(o, S("?")) || is_p(o, S("*")) || is_p(o, S("+"))) {
+                if (++p->depth > 200) return fail_at(p, o, "expression nested too deeply");
+                adv(p, o);
+                r = wrap1(p, is_p(o, S("?")) ? RN_OPT : RN_REP, r, is_p(o, S("+")));
+                continue;
+            }
         }
         if (p->g == G_EBNF && is_p(o, S("-"))) {
+            if (++p->depth > 200) return fail_at(p, o, "expression nested too deeply");
             adv(p, o);
             RNode *ex = p_primary(p), *s = mk(p, RN_SEQ, (Str){}), *m = mk(p, RN_TERM, S("-"));
             if (!ex || !s || !m || !add(p, s, r) || !add(p, s, m) || !add(p, s, ex)) return nullptr;
@@ -280,6 +289,7 @@ static RNode *p_term(RP p[static 1]) {
         if (quote) o[on++] = '"';
         r = mk(p, RN_SPECIAL, (Str){.p = o, .n = on});
     }
+    p->depth = base;
     return r;
 }
 
@@ -374,7 +384,7 @@ static void measure(Arena a[static 1], RNode r[static 1]) {
     }
 }
 
-typedef struct DC { Buf *b; BBox *bb; Arena *a; } DC;
+typedef struct DC { Buf *b; Arena *a; } DC;
 
 static void M(Buf b[static 1], double x, double y) { buf_lit(b, "M "); buf_num(b, x); buf_ch(b, ' '); buf_num(b, y); buf_ch(b, ' '); }
 static void L(Buf b[static 1], double x, double y) { buf_lit(b, "L "); buf_num(b, x); buf_ch(b, ' '); buf_num(b, y); buf_ch(b, ' '); }
@@ -397,7 +407,6 @@ static void draw(DC c[static 1], const RNode r[static 1], double ox, double oy) 
         else buf_lit(b, "\"/>");
         buf_lit(b, "<text x=\""); buf_num(b, ox + r->w / 2); buf_lit(b, "\" y=\""); buf_num(b, oy + r->h / 2);
         buf_lit(b, "\">"); buf_xml(b, label_of(c->a, r)); buf_lit(b, "</text></g>");
-        bb_add(c->bb, ox, oy, ox + r->w, oy + r->h);
         break;
     }
     case RN_SEQ: {
@@ -446,7 +455,6 @@ static void draw(DC c[static 1], const RNode r[static 1], double ox, double oy) 
         P0(b); M(b, ox, oy + cy); A(b, false, ox + AR, oy + cy - AR); L(b, ox + AR, oy + AR); A(b, true, ox + 2 * AR, oy);
         L(b, ox + tw - 2 * AR, oy); A(b, true, ox + tw - AR, oy + AR); L(b, ox + tw - AR, oy + cy - AR); A(b, false, ox + tw, oy + cy);
         P1(b);
-        bb_add(c->bb, ox, oy, ox + tw, oy + r->h);
         break;
     }
     case RN_REP: {
@@ -465,7 +473,6 @@ static void draw(DC c[static 1], const RNode r[static 1], double ox, double oy) 
             L(b, ox + tw - 2 * AR, oy); A(b, true, ox + tw - AR, oy + AR); L(b, ox + tw - AR, oy + cy - AR); A(b, false, ox + tw, oy + cy);
             P1(b);
         }
-        bb_add(c->bb, ox, oy, ox + tw, oy + ly + AR + 1);
         break;
     }
     }
@@ -516,8 +523,7 @@ DIAG_FN(railroad_render) {
         return diag_fail(err_off, msg, bs + p.eoff, p.err);
     }
     Buf b = {};
-    BBox bb = BB_EMPTY;
-    DC dc = {.b = &b, .bb = &bb, .a = a};
+    DC dc = {.b = &b, .a = a};
     double y = PADDING, maxw = 0;
     for (size_t k = 0; k < rules.n; k++) {
         RNode *d = rules.v[k].def;

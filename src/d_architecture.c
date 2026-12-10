@@ -38,10 +38,13 @@ static const DRule THEME[] = {
 };
 
 typedef struct AAlign { bool col; Str ids; size_t off; } AAlign;
-static bool idc(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || (unsigned char)c >= 0x80; }
 static Str take_id(Str s[static 1]) {
     size_t i = 0;
-    while (i < s->n && idc(s->p[i]) && !(s->p[i] == '-' && i + 1 < s->n && s->p[i + 1] == '-')) i++;
+    for (;;) {
+        i = scan_id(s->n, s->p, i);
+        if (i >= s->n || s->p[i] != '-' || (i + 1 < s->n && s->p[i + 1] == '-')) break; /* '-' is an id byte, '--' starts an edge */
+        i++;
+    }
     Str r = {.p = s->p, .n = i};
     s->p += i, s->n -= i;
     return r;
@@ -57,6 +60,13 @@ static Str take_id(Str s[static 1]) {
 static int pdx(char p) { return p == 'R' ? 1 : p == 'L' ? -1 : 0; }
 static int pdy(char p) { return p == 'B' ? 1 : p == 'T' ? -1 : 0; }
 static int sgn(int v) { return (v > 0) - (v < 0); }
+
+/* one extent for a node, shared by the group bbox, the diagram bbox and HW (path routing):
+ * half-width of what is drawn - the label, or the id when unlabelled (the drawing's fallback) */
+static double node_hw(const ANode nd[static 1], double fs) {
+    if (nd->junction) return 5; /* the r=4 circle, plus slack */
+    return fmax(IS / 2, text_width(nd->label.n ? nd->label : nd->id, fs) / 2 + 4);
+}
 
 static void glyph(Buf b[static 1], Str icon, double x, double y, double s) { /* x,y top-left of s×s tile */
     double u = s / 80;
@@ -109,14 +119,15 @@ static double path_hits(size_t np, const double P[static 2 * np], size_t nn, con
                         const double cy[static nn], const double hw[static nn], uint32_t a, uint32_t b, char pa, char pb) {
     double h = 0;
     for (size_t i = 0; i + 1 < np; i++) {
-        double x0 = fmin(P[2 * i], P[2 * i + 2]), x1 = fmax(P[2 * i], P[2 * i + 2]), y0 = fmin(P[2 * i + 1], P[2 * i + 3]), y1 = fmax(P[2 * i + 1], P[2 * i + 3]);
         for (size_t v = 0; v < nn; v++) {
             if (N[v].junction) continue;
             /* own box is fine on the segment leaving / entering it outward through its port */
             if (v == a && i == 0 && (P[2] - P[0]) * pdx(pa) + (P[3] - P[1]) * pdy(pa) > 0) continue;
             if (v == b && i + 2 == np && (P[2 * i] - P[2 * i + 2]) * pdx(pb) + (P[2 * i + 1] - P[2 * i + 3]) * pdy(pb) > 0) continue;
-            double ox = fmin(x1, cx[v] + hw[v]) - fmax(x0, cx[v] - hw[v]), oy = fmin(y1, cy[v] + IS / 2 + 22) - fmax(y0, cy[v] - IS / 2);
-            if (ox >= 0 && oy >= 0) h += 1 + ox + oy;
+            double t[2];
+            if (!seg_box_clip(P[2 * i], P[2 * i + 1], P[2 * i + 2], P[2 * i + 3], cx[v] - hw[v], cy[v] - IS / 2, cx[v] + hw[v], cy[v] + IS / 2 + 22, t))
+                continue;
+            h += 1 + (t[1] - t[0]) * hypot(P[2 * i + 2] - P[2 * i], P[2 * i + 3] - P[2 * i + 1]);
         }
     }
     return h;
@@ -345,7 +356,7 @@ DIAG_FN(architecture_render) {
     for (size_t i = 0; i < nn; i++) {
         for (int32_t g = N[i].group; g != NONE; g = gv.v[g].parent) {
             AGroup *G = &gv.v[g];
-            double hw = N[i].junction ? 5 : fmax(IS / 2, text_width(N[i].label, fs) / 2), bot = N[i].junction ? 5 : IS / 2 + 26;
+            double hw = node_hw(&N[i], fs), bot = N[i].junction ? 5 : IS / 2 + 26;
             double x0 = cx[i] - hw - 20, x1 = cx[i] + hw + 20, y0 = cy[i] - IS / 2 - 20, y1 = cy[i] + bot + 15;
             if (!G->any) G->x0 = x0, G->x1 = x1, G->y0 = y0, G->y1 = y1, G->any = true;
             else G->x0 = fmin(G->x0, x0), G->x1 = fmax(G->x1, x1), G->y0 = fmin(G->y0, y0), G->y1 = fmax(G->y1, y1);
@@ -364,14 +375,14 @@ DIAG_FN(architecture_render) {
     for (size_t g = 0; g < gv.n; g++) gv.v[g].y0 -= 30; /* title band */
     BBox bb = {INFINITY, INFINITY, -INFINITY, -INFINITY};
     for (size_t i = 0; i < nn; i++) {
-        double hw = fmax(IS / 2, text_width(N[i].label, fs) / 2 + 4);
-        bb_add(&bb, cx[i] - hw, cy[i] - IS / 2, cx[i] + hw, cy[i] + IS / 2 + 30);
+        double hw = node_hw(&N[i], fs);
+        bb_add(&bb, cx[i] - hw, cy[i] - (N[i].junction ? 5 : IS / 2), cx[i] + hw, cy[i] + (N[i].junction ? 5 : IS / 2 + 30));
     }
     for (size_t g = 0; g < gv.n; g++) bb_add(&bb, gv.v[g].x0, gv.v[g].y0, gv.v[g].x1, gv.v[g].y1);
     if (title.n) bb.y0 -= 34;
     double *HW = ANEW(a, double, nn + 1); /* service half-widths (icon or label) */
     if (!HW) return MMD_ERR_NOMEM;
-    for (size_t i = 0; i < nn; i++) HW[i] = fmax(IS / 2, text_width(N[i].label.n ? N[i].label : N[i].id, fs) / 2 + 4);
+    for (size_t i = 0; i < nn; i++) HW[i] = node_hw(&N[i], fs);
     double *SG = ANEW(a, double, 4 * 8 * (ev.n + 1)); /* routed segments, for de-bundling detours */
     if (!SG) return MMD_ERR_NOMEM;
     size_t ns = 0;

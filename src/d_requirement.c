@@ -44,6 +44,7 @@ DIAG_FN(requirement_render) {
     VEC(RInfo) ri = {};
     VEC(RRel) rr = {};
     int32_t body = NONE;
+    bool drop = false; /* re-declared block: mermaid keeps the first definition, fields and all */
     while (dg_next_line(&it, &line, &lo)) {
         if (body != NONE) {
             if (str_eq(line, S("}"))) { body = NONE; continue; }
@@ -55,7 +56,7 @@ DIAG_FN(requirement_render) {
             if (r->elem) slot = str_ieq(k, S("type")) ? 0 : str_ieq(k, S("docref")) ? 1 : -1;
             else slot = str_ieq(k, S("id")) ? 0 : str_ieq(k, S("text")) ? 1 : str_ieq(k, S("risk")) ? 2 : str_ieq(k, S("verifymethod")) ? 3 : -1;
             if (slot < 0) return diag_fail(err_off, msg, lo, "unknown requirement field");
-            r->f[slot] = slot >= 2 ? cap(a, v) : v;
+            if (!drop) r->f[slot] = slot >= 2 ? cap(a, v) : v;
             continue;
         }
         if (str_starts(line, S("direction "))) {
@@ -76,8 +77,13 @@ DIAG_FN(requirement_render) {
             int32_t v = dg_node(&g, name, &fresh);
             if (v == NONE) return MMD_ERR_NOMEM;
             while (ri.n <= (size_t)v) if (!VEC_PUSH(a, &ri, (RInfo){})) return MMD_ERR_NOMEM;
-            ri.v[v].kind = (Str){.p = KINDS[kind].disp, .n = strlen(KINDS[kind].disp)};
-            ri.v[v].elem = kind == countof(KINDS) - 1;
+            bool is_elem = kind == countof(KINDS) - 1;
+            /* mermaid: addRequirement/addElement ignore a name already in the map
+             * (the new block's collected fields are discarded with it), so the
+             * first definition stands; a first definition resets any stale fields */
+            drop = ri.v[v].kind.n && ri.v[v].elem == is_elem;
+            if (!drop)
+                ri.v[v] = (RInfo){.kind = (Str){.p = KINDS[kind].disp, .n = strlen(KINDS[kind].disp)}, .elem = is_elem};
             body = v;
             continue;
         }
