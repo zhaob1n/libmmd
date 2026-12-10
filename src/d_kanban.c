@@ -60,11 +60,7 @@ DIAG_FN(kanban_render) {
         }
         if (!cols.n) return diag_fail(err_off, msg, lo, "card before any column");
         KItem k = {.label = lab, .col = (uint32_t)cols.n - 1};
-        for (Str m = meta; m.n;) { /* key: value pairs */
-            const char *cm = memchr(m.p, ',', m.n);
-            size_t L = cm ? (size_t)(cm - m.p) : m.n;
-            Str kv = str_trim((Str){.p = m.p, .n = L});
-            m = cm ? (Str){.p = cm + 1, .n = m.n - L - 1} : (Str){};
+        for (Str m = meta, kv; str_next_item(&m, ',', &kv);) { /* key: value pairs */
             const char *col = memchr(kv.p, ':', kv.n);
             if (!col) continue;
             Str key = str_trim((Str){.p = kv.p, .n = (size_t)(col - kv.p)}), val = dg_unquote((Str){.p = col + 1, .n = kv.n - (size_t)(col + 1 - kv.p)}, true);
