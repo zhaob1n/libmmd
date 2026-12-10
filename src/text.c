@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include "text.h"
+#include "utf8.h"
 #include "eaw_tbl.inc"
 #include <math.h>
 
@@ -105,9 +106,11 @@ double text_width(Str s, double fs) {
             size_t el;
             if (decode_ent(s, i, &e, &el)) { cp = e; len = el; goto have; }
         }
-        if (c >= 0xF0 && i + 3 < n) { cp = ((c & 7u) << 18) | ((p[i + 1] & 63u) << 12) | ((p[i + 2] & 63u) << 6) | (p[i + 3] & 63u); len = 4; }
-        else if (c >= 0xE0 && i + 2 < n) { cp = ((c & 15u) << 12) | ((p[i + 1] & 63u) << 6) | (p[i + 2] & 63u); len = 3; }
-        else if (c >= 0xC0 && i + 1 < n) { cp = ((c & 31u) << 6) | (p[i + 1] & 63u); len = 2; }
+        { /* strict decode; an invalid maximal subpart measures as one U+FFFD glyph */
+            bool valid;
+            len = utf8_step(n, p, i, &valid);
+            cp = valid ? utf8_decode(n, p, i) : 0xFFFD;
+        }
     have:
         acc += cp_width(cp);
         if (cp >= 32 && cp < 127 && prev && KL[prev - 32]) acc += KT[KL[prev - 32] - 1][cp - 32];
@@ -184,13 +187,9 @@ double text_width_os(Str s, double fs) {
             if (decode_ent(s, i, &cp, &el)) {
                 if (cp >= 32 && cp < 127) acc += OS_ADV[cp - 32] * fs / 1000.0;
                 else if (cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-                    char u[4];
-                    size_t k = 0;
-                    if (cp < 0x80) u[k++] = (char)cp;
-                    else if (cp < 0x800) u[k++] = (char)(0xC0 | cp >> 6), u[k++] = (char)(0x80 | (cp & 63));
-                    else if (cp < 0x10000) u[k++] = (char)(0xE0 | cp >> 12), u[k++] = (char)(0x80 | ((cp >> 6) & 63)), u[k++] = (char)(0x80 | (cp & 63));
-                    else u[k++] = (char)(0xF0 | cp >> 18), u[k++] = (char)(0x80 | ((cp >> 12) & 63)), u[k++] = (char)(0x80 | ((cp >> 6) & 63)), u[k++] = (char)(0x80 | (cp & 63));
-                    acc += text_width((Str){.p = u, .n = k}, fs);
+                    unsigned char u[4];
+                    size_t k = utf8_encode(cp, u);
+                    acc += text_width((Str){.p = (const char *)u, .n = k}, fs);
                 } else acc += cp_width(cp) * fs / 2048.0;
                 i += el;
                 continue;
