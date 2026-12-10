@@ -25,6 +25,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -168,10 +169,6 @@ static void one(size_t i, void *) {
 
 static const char usage[] = "usage: sbs [--gallery] [--ours] [--mmd BIN | --base REV] [-o OUT] INPUT...";
 
-static bool ends_with(const char *s, const char *end) {
-    size_t n = strlen(s), k = strlen(end);
-    return n >= k && !strcmp(s + n - k, end);
-}
 
 int main(int argc, char *argv[]) {
     qa_at_root(argc, argv);
@@ -185,17 +182,19 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(a, "--base") && i + 1 < argc) g.mmd = base_mmd(argv[++i]);
         else if (!strcmp(a, "-o") && i + 1 < argc) out = qa_from_cwd(argv[++i]);
         else if (a[0] == '-') qa_die("%s", usage);
-        else if (ends_with(a, ".mmd")) qa_push(&src, qa_fmt("%s", a));
+        else if (qa_ends_with(a, ".mmd")) qa_push(&src, qa_fmt("%s", a));
         else {
             size_t n = src.n;
-            char *pat = qa_fmt("tests/docs/%s/*.mmd", a);
+            struct stat st;
+            /* a directory as given (qa_at_root may have made it absolute); a bare name is a tests/docs directory */
+            char *pat = stat(a, &st) == 0 && S_ISDIR(st.st_mode) ? qa_fmt("%s/*.mmd", a) : qa_fmt("tests/docs/%s/*.mmd", a);
             qa_glob(&src, pat);
             if (src.n == n) qa_die("%s: neither a .mmd file nor a tests/docs directory", a);
             free(pat);
         }
     }
     if (!src.n) qa_die("%s", usage);
-    bool file = out && ends_with(out, ".png");
+    bool file = out && qa_ends_with(out, ".png");
     if (file && src.n > 1) qa_die("-o %s takes a single input", out);
     if (!out) out = g.mode == GALLERY ? "docs/gallery" : qa_scratch("sbs");
     if (!file) qa_mkdirs(out);
@@ -217,6 +216,13 @@ int main(int argc, char *argv[]) {
         j->tag = qa_fmt("%.*s", (int)(strlen(t) - 4), t);
         for (char *p = j->tag; *p; p++)
             if (*p == '/') *p = '_';
+        for (size_t k = 0; k < i; k++) /* tags must not collide: jobs would overwrite each other's outputs */
+            if (!strcmp(j->tag, g.jobs[k].tag)) {
+                char *u = qa_fmt("%s-%zu", j->tag, i);
+                free(j->tag);
+                j->tag = u;
+                break;
+            }
         j->png = file ? qa_fmt("%s", out) : qa_fmt("%s/%s.png", out, j->tag);
     }
     g.css = "";

@@ -24,24 +24,18 @@ enum { BATCH = 40 }; /* SVGs per page */
 
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static char *replace(const char *s, const char *from, const char *to) {
-    qa_buf b = {};
-    qa_put(&b, 0, "");
-    for (const char *f; (f = strstr(s, from)); s = f + strlen(from)) {
-        qa_put(&b, (size_t)(f - s), s);
-        qa_puts(&b, to);
-    }
-    qa_puts(&b, s);
-    return b.p;
-}
 
-typedef struct job { char **files, **svg; const char *bin; } job;
+typedef struct job { char **files, **svg, **fail; const char *bin; } job;
 
-/* mmd's SVG of files[i] without its XML declaration; nullptr when mmd failed */
+/* mmd's SVG of files[i] without its XML declaration; on failure fail[i] holds the first error line */
 static void render(size_t i, void *ctx) {
     job *j = ctx;
     qa_res r = qa_exec(j->bin, j->files[i], "-o", "-");
-    if (r.code) return;
+    if (r.code) {
+        j->fail[i] = strndup(r.err, strcspn(r.err, "\n"));
+        qa_res_free(&r);
+        return;
+    }
     for (char *x; (x = strstr(r.out, "<?xml")) && strchr(x, '>');) {
         char *gt = strchr(x, '>') + 1;
         memmove(x, gt, strlen(gt) + 1);
@@ -61,22 +55,6 @@ static char *svg_id(const char *s) {
     return nullptr;
 }
 
-/* Python's repr() of a str, as far as short labels go: C0 and C1 controls, U+00A0 and soft hyphens
- * escaped, other non-ASCII as is */
-static void put_repr(qa_buf b[static 1], const char *s) {
-    char q = strchr(s, '\'') && !strchr(s, '"') ? '"' : '\'';
-    qa_put(b, 1, &q);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '\\' || *p == q) qa_putf(b, "\\%c", *p);
-        else if (*p == '\t') qa_puts(b, "\\t");
-        else if (*p == '\n') qa_puts(b, "\\n");
-        else if (*p == '\r') qa_puts(b, "\\r");
-        else if (*p < 0x20 || *p == 0x7f) qa_putf(b, "\\x%02x", *p);
-        else if (*p == 0xc2 && (p[1] <= 0xa0 || p[1] == 0xad)) qa_putf(b, "\\x%02x", *++p);
-        else qa_put(b, 1, (const char *)p);
-    }
-    qa_put(b, 1, &q);
-}
 
 /* splits a record of quality_scan.js in place at its tabs, undoing \\ \t \n \r */
 static size_t split(char *line, char *field[static 9]) {
@@ -113,8 +91,8 @@ static char *scan(const job j[static 1], size_t from, size_t to, const char *js,
         char *s = j->svg[i], *sid = svg_id(s);
         if (sid) { /* the page holds many SVGs: make the root id (and its #id style selectors) unique */
             char *u = qa_fmt("%s-q%zu", sid, parts);
-            s = replace(s, qa_fmt("id=\"%s\"", sid), qa_fmt("id=\"%s\"", u));
-            s = replace(s, qa_fmt("#%s", sid), qa_fmt("#%s", u));
+            s = qa_replace(s, qa_fmt("id=\"%s\"", sid), qa_fmt("id=\"%s\"", u));
+            s = qa_replace(s, qa_fmt("#%s", sid), qa_fmt("#%s", u));
         }
         qa_puts(&h, "<div data-f=\"");
         qa_put_xml(&h, j->files[i]);
@@ -133,8 +111,8 @@ static char *scan(const job j[static 1], size_t from, size_t to, const char *js,
     if (!e) qa_die("%s: no <pre id=\"out\"> in Chrome's DOM", page);
     *e = 0;
     /* the text as Chrome serialises it: & < > and U+00A0 escaped */
-    s = replace(s + strlen("<pre id=\"out\">"), "&lt;", "<");
-    s = replace(replace(replace(s, "&gt;", ">"), "&nbsp;", "\u00a0"), "&amp;", "&");
+    s = qa_replace(s + strlen("<pre id=\"out\">"), "&lt;", "<");
+    s = qa_replace(qa_replace(qa_replace(s, "&gt;", ">"), "&nbsp;", "\u00a0"), "&amp;", "&");
     size_t n = strlen(s);
     if (n < 4 || strcmp(s + n - 4, "end\n") || (n > 4 && s[n - 5] != '\n'))
         qa_die("%s: tools/quality_scan.js did not finish", page);
@@ -160,20 +138,28 @@ int main(int argc, char *argv[]) {
     }
     size_t len;
     char *js = qa_read("tools/quality_scan.js", &len), *dir = qa_tmpdir("scan"), *page = qa_fmt("%s/p.html", dir);
-    job j = {.files = files.v, .svg = qa_alloc((files.n + 1) * sizeof *j.svg), .bin = bin && *bin ? bin : "build/release/mmd"};
+    job j = {.files = files.v, .svg = qa_alloc((files.n + 1) * sizeof *j.svg), .fail = qa_alloc((files.n + 1) * sizeof *j.fail),
+             .bin = bin && *bin ? bin : "build/release/mmd"};
     qa_parallel(files.n, render, &j);
+    size_t failed = 0;
+    for (size_t i = 0; i < files.n; i++)
+        if (j.fail[i]) failed += printf("FAIL %s: %s\n", files.v[i], j.fail[i]) > 0;
 
     for (size_t i = 0; i < files.n; i += BATCH) {
         /* a record per file and kind, the kinds of a file together */
         char *rec = scan(&j, i, i + BATCH < files.n ? i + BATCH : files.n, js, page);
         while (*rec) {
-            size_t flen = strcspn(rec, "\t");
+            size_t flen = strcspn(rec, "\t\n");
+            if (rec[flen] != '\t') { /* a line without a tab: skip it, never spin on it */
+                rec += flen + (rec[flen] == '\n');
+                continue;
+            }
             char *file = strndup(rec, flen), *rel = file;
             if (!strncmp(file, root, strlen(root)) && file[strlen(root)] == '/') rel += strlen(root) + 1;
             qa_buf line = {};
             qa_strs hid = {};
             while (!strncmp(rec, file, flen) && rec[flen] == '\t') {
-                char *field[9], *next = strchr(rec, '\n') + 1;
+                char *field[9], *nl = strchr(rec, '\n'), *next = nl ? nl + 1 : rec + strlen(rec);
                 next[-1] = 0;
                 size_t n = split(rec, field);
                 rec = next;
@@ -186,10 +172,10 @@ int main(int argc, char *argv[]) {
                 qa_putf(&line, "%s'%s': (%s, [", line.n ? ", " : "", field[1], field[2]);
                 for (size_t k = 3; k + 1 < n; k += 2) {
                     qa_puts(&line, k > 3 ? ", [" : "[");
-                    put_repr(&line, field[k]);
+                    qa_put_repr(&line, field[k]);
                     qa_puts(&line, ", ");
                     if (px) qa_puts(&line, field[k + 1]);
-                    else put_repr(&line, field[k + 1]);
+                    else qa_put_repr(&line, field[k + 1]);
                     qa_puts(&line, "]");
                 }
                 qa_puts(&line, "])");
@@ -204,5 +190,5 @@ int main(int argc, char *argv[]) {
         }
     }
     qa_rmtree(dir);
-    return 0;
+    return failed != 0;
 }

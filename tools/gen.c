@@ -9,6 +9,7 @@
  *                                 TYPE_I.mmd: larger diagrams of every type to stress layout quality;
  *                                 scale multiplies the upper bounds (those >= 6) of the size ranges */
 #include "qa/qa.h"
+#include <ctype.h>
 
 static qa_rng R;
 static qa_buf o; /* the diagram being generated */
@@ -114,7 +115,7 @@ static long rr(long n) { return qa_below(&R, (uint32_t)n); }
 static void put_word(qa_buf b[static 1], const char *s, bool title, const char *sp) {
     for (bool start = true; *s; start = *s++ == ' ')
         if (*s == ' ') qa_puts(b, sp);
-        else qa_putf(b, "%c", title && start ? *s - 'a' + 'A' : *s);
+        else qa_putf(b, "%c", title && start && islower((unsigned char)*s) ? *s - 'a' + 'A' : *s);
 }
 
 static void flow(void) {
@@ -449,12 +450,6 @@ static void arch(void) {
     }
 }
 
-static long number(const char *s) {
-    char *end;
-    long v = strtol(s, &end, 10);
-    if (end == s || *end) qa_die("not a whole number: %s", s);
-    return v;
-}
 
 static void stress(int argc, char *argv[]) {
     static const struct { const char *name; void (*fn)(void); } types[] = {
@@ -465,8 +460,8 @@ static void stress(int argc, char *argv[]) {
         {"arch", arch},
     };
     if (argc < 1) qa_die("usage: gen stress OUTDIR [per_type=3] [seed=1] [scale=1]");
-    long per = argc > 1 ? number(argv[1]) : 3;
-    qa_seed(&R, argc > 2 ? (uint32_t)number(argv[2]) : 1);
+    long per = argc > 1 ? qa_number(argv[1]) : 3;
+    qa_seed(&R, argc > 2 ? (uint32_t)qa_number(argv[2]) : 1);
     scale = 1;
     if (argc > 3) {
         char *end;
