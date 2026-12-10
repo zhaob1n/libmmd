@@ -47,6 +47,9 @@ Str dcfg_preset_var(const char var[static 1]);
 bool dcfg_dark(void); /* the theme in effect's darkMode */
 /* palette entry <prefix><i> (pie1.., cScale0.., git0..) from themeVariables / named theme, else def */
 const char *dcfg_pal(const char prefix[static 1], size_t i, const char def[static 1]);
+/* the default theme's cScaleN/cScaleInvN as mermaid prints them (one copy for every renderer
+ * whose fallback palette is the default theme's) */
+extern const char DCFG_CSCALE[12][8], DCFG_CSCALE_INV[12][8];
 /* i-th (mod count) item of a comma-separated colour list, e.g. xyChart.plotColorPalette, else def */
 const char *dcfg_list(const char var[static 1], size_t i, const char def[static 1]);
 Str dcfg_get(const char key[static 1]);         /* last match, or empty; "themeVariables.x" etc. */

@@ -9,6 +9,12 @@
 #include <stdio.h>
 #include <string.h>
 
+/* the default theme's cScaleN/cScaleInvN as mermaid prints them */
+const char DCFG_CSCALE[12][8] = {"#8686ff", "#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2",
+                                 "#ff8686", "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
+const char DCFG_CSCALE_INV[12][8] = {"#ffffb9", "#ababff", "#d0b9ff", "#dcffb9", "#b9ffb9", "#b9ffdc",
+                                     "#b9ffff", "#b9dcff", "#dcb9ff", "#ffb9dc", "#ffb9b9", "#ffdcb9"};
+
 static thread_local DCfg cur;
 static thread_local Arena *cur_a;
 static thread_local size_t cur_cap;

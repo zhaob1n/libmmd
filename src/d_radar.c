@@ -10,8 +10,7 @@
 #include "text.h"
 
 typedef struct Axis { Str id, label; } Axis;
-/* mermaid 11 default cScale (radarCurve-N) */
-constexpr char COL[][8] = {"#8686ff", "#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2", "#ff8686", "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
+/* mermaid 11 default cScale (radarCurve-N): DCFG_CSCALE */
 typedef struct Curve { Str id, label; uint32_t v0; } Curve;
 
 /* the radar theme variables mermaid's styles read (themeVariables.radar.*); its config section's
@@ -173,7 +172,7 @@ DIAG_FN(radar_render) {
     double *P = ANEW(a, double, 2 * na);
     if (!P) return MMD_ERR_NOMEM;
     for (size_t c = 0; c < cv.n; c++) {
-        const char *col = dcfg_pal("cScale", c % countof(COL), COL[c % countof(COL)]);
+        const char *col = dcfg_pal("cScale", c % countof(DCFG_CSCALE), DCFG_CSCALE[c % countof(DCFG_CSCALE)]);
         for (size_t k = 0; k < na; k++) {
             double v = vals.v[cv.v[c].v0 + k], r = R * fmin(fmax((v - vmin) / (vmax - vmin), 0), 1);
             P[2 * k] = CX + r * cos(axis_angle(k, na)), P[2 * k + 1] = cy + r * sin(axis_angle(k, na));
@@ -193,7 +192,7 @@ DIAG_FN(radar_render) {
     }
     if (legend)
         for (size_t c = 0; c < cv.n; c++) {
-            const char *col = dcfg_pal("cScale", c % countof(COL), COL[c % countof(COL)]);
+            const char *col = dcfg_pal("cScale", c % countof(DCFG_CSCALE), DCFG_CSCALE[c % countof(DCFG_CSCALE)]);
             double y = cy - R + 20 * (double)c;
             buf_lit(out, "<rect class=\"lb\" x=\""); buf_num(out, CX + R + 50); buf_lit(out, "\" y=\""); buf_num(out, y - 6);
             buf_lit(out, "\" width=\"12\" height=\"12\" fill=\""); buf_cstr(out, col);

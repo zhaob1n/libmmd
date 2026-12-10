@@ -12,11 +12,7 @@ typedef struct Period { Str name; uint32_t sec, e0, ne; } Period;
 constexpr char CSS[] =
     "#mermaid .tl4{font-size:4ex;font-weight:bold;}#mermaid .t16{font-size:16px;}"
     "#mermaid .dl{stroke-width:2px;stroke-dasharray:5 5;}#mermaid .ax4{stroke-width:4px;}";
-/* the default theme's cScale, cScaleInv; its cScaleLabel is white on slots 0 and 3, black elsewhere */
-constexpr char COL[][8] = {"#8686ff", "#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2",
-                                  "#ff8686", "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
-constexpr char INV[][8] = {"#ffffb9", "#ababff", "#d0b9ff", "#dcffb9", "#b9ffb9", "#b9ffdc",
-                                  "#b9ffff", "#b9dcff", "#dcb9ff", "#ffb9dc", "#ffb9b9", "#ffdcb9"};
+/* default theme palettes are DCFG_CSCALE/DCFG_CSCALE_INV in d_cfg.c; cScaleLabel is white on slots 0 and 3, black elsewhere */
 
 typedef VEC(Str) StrVec;
 
@@ -42,10 +38,10 @@ static double tl_vh(Str w, double pad) {
  * colours slot ci's path cScale<ci>, line cScaleInv<ci>, text cScaleLabel<ci> */
 static void tl_node(Buf out[static 1], double x, double y, double w, double h, Str t, size_t ci, double pad) {
     buf_lit(out, "<g transform=\"translate("); buf_num(out, x); buf_lit(out, ","); buf_num(out, y); buf_lit(out, ")\">");
-    buf_lit(out, "<path fill=\""); buf_cstr(out, dcfg_pal("cScale", ci, COL[ci]));
+    buf_lit(out, "<path fill=\""); buf_cstr(out, dcfg_pal("cScale", ci, DCFG_CSCALE[ci]));
     buf_lit(out, "\" d=\"M0 "); buf_num(out, h - 5); buf_lit(out, " v"); buf_num(out, -h + 10);
     buf_lit(out, " q0,-5,5,-5 h"); buf_num(out, w - 10); buf_lit(out, " q5,0,5,5 v"); buf_num(out, h - 5); buf_lit(out, " H0 Z\"/>");
-    buf_lit(out, "<line stroke-width=\"3\" stroke=\""); buf_cstr(out, dcfg_pal("cScaleInv", ci, INV[ci]));
+    buf_lit(out, "<line stroke-width=\"3\" stroke=\""); buf_cstr(out, dcfg_pal("cScaleInv", ci, DCFG_CSCALE_INV[ci]));
     buf_lit(out, "\" x1=\"0\" y1=\""); buf_num(out, h); buf_lit(out, "\" x2=\""); buf_num(out, w);
     buf_lit(out, "\" y2=\""); buf_num(out, h); buf_lit(out, "\"/><g fill=\"");
     buf_cstr(out, dcfg_pal("cScaleLabel", ci, ci == 0 || ci == 3 ? "#fff" : "#000")); buf_lit(out, "\">");
@@ -58,7 +54,7 @@ static void tl_node(Buf out[static 1], double x, double y, double w, double h, S
 }
 /* ` stroke="colour"` for the `.lineWrapper line`s (axis, event lines): the last cScaleLabel genSections writes */
 static void tl_linecol(Buf out[static 1]) {
-    buf_lit(out, " stroke=\""); buf_cstr(out, dcfg_pal("cScaleLabel", countof(COL) - 1, "#000")); buf_ch(out, '"');
+    buf_lit(out, " stroke=\""); buf_cstr(out, dcfg_pal("cScaleLabel", countof(DCFG_CSCALE) - 1, "#000")); buf_ch(out, '"');
 }
 
 DIAG_FN(timeline_render) {
@@ -142,13 +138,13 @@ DIAG_FN(timeline_render) {
             for (size_t k = 0; k < (secs.n ? secs.n : 1); k++) {
                 double ty = my;
                 if (secs.n) {
-                    if (pass) tl_node(out, TX - (NW + 2 * P + 20), my, SW + 2 * P, mSH, ws[k], k % countof(COL), P);
+                    if (pass) tl_node(out, TX - (NW + 2 * P + 20), my, SW + 2 * P, mSH, ws[k], k % countof(DCFG_CSCALE), P);
                     ty = my + mSH + 20;
                 }
                 size_t c = 0;
                 for (size_t i = 0; i < per.n; i++) {
                     if (secs.n && per.v[i].sec != k) continue;
-                    size_t ci = (secs.n ? k : MULTI ? i : 0) % countof(COL);
+                    size_t ci = (secs.n ? k : MULTI ? i : 0) % countof(DCFG_CSCALE);
                     if (pass) tl_node(out, TX - 20 - (NW + 2 * P), ty, NW + 2 * P, fmax(hp[i], mTH), wp[i], ci, P);
                     bot = fmax(bot, ty + fmax(hp[i], mTH));
                     double ey = ty;
@@ -234,12 +230,12 @@ DIAG_FN(timeline_render) {
     double x = X0;
     for (size_t k = 0; k < (hs ? secs.n : 1); k++) {
         size_t c = hs ? cnt[k] : per.n;
-        if (hs) tl_node(out, x, 50, 200 * (double)(c ? c : 1) - 10, fmax(sh[k], maxSH), wsec[k], k % countof(COL), 20);
+        if (hs) tl_node(out, x, 50, 200 * (double)(c ? c : 1) - 10, fmax(sh[k], maxSH), wsec[k], k % countof(DCFG_CSCALE), 20);
         size_t idx = 0;
         for (size_t i = 0; i < per.n; i++) {
             if (hs && per.v[i].sec != k) continue;
             double px = x + 200 * (double)idx++;
-            size_t ci = (hs ? k : MULTI ? i : 0) % countof(COL);
+            size_t ci = (hs ? k : MULTI ? i : 0) % countof(DCFG_CSCALE);
             buf_lit(out, "<line class=\"dl\" marker-end=\"url(#tarrow)\""); tl_linecol(out); buf_lit(out, " x1=\""); buf_num(out, px + 95);
             buf_lit(out, "\" y1=\""); buf_num(out, ty + maxTH); buf_lit(out, "\" x2=\""); buf_num(out, px + 95);
             buf_lit(out, "\" y2=\""); buf_num(out, ty + maxTH + 200 + maxELL); buf_lit(out, "\"/>");

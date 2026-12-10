@@ -24,10 +24,10 @@ constexpr char CSS[] =
     "#mermaid .sh{font-size:12px;font-weight:bold;}#mermaid .lf{fill-opacity:.3;stroke-width:3px;}"
     "#mermaid .sv{font-size:10px;font-style:italic;}"
     "#mermaid .sec{fill-opacity:.6;stroke-width:2px;stroke-opacity:.4;}#mermaid .ttl{font-size:16px;fill:#333;}";
-/* mermaid 11 default cScale (hsl(h,100%,~76%)): sections fill .6 opacity, leaves .3 with a 3px same-colour border */
-constexpr char SEC[][8] = {"#8686ff", "#ffff78", "#d7ff86", "#86c2ff", "#86ffff", "#86ffc2", "#ff86ff", "#ff8686"};
+/* mermaid 11 default cScalePeer (hsl(h,100%,~56%)) and label colours; cScale itself is
+ * DCFG_CSCALE in d_cfg.c, indexed through TMI below (its k-th entry is cScale[TMI[k]]) */
 constexpr char SECD[][8] = {"#3939ff", "#ffff2c", "#b5ff20", "#399cff", "#39ffff", "#39ff9c", "#ff39ff", "#ff3939"};
-constexpr unsigned char TMI[] = {0, 1, 2, 11, 10, 9, 4, 6}; /* SEC[k] == cScale[TMI[k]] */
+constexpr unsigned char TMI[] = {0, 1, 2, 11, 10, 9, 4, 6};
 constexpr char SECT[][8] = {"#fff", "#000", "#000", "#000", "#000", "#000", "#000", "#000"};
 
 /* ---- d3-hierarchy 3 treemap() port: squarify (ratio phi), paddings, .round(true) ---- */
@@ -133,9 +133,9 @@ static void put_c(Buf out[static 1], const char pfx[static 1], size_t i) {
         if (i == 0) { buf_lit(out, "transparent"); return; }
         i--;
     } else i %= 12;
-    const char (*tab)[8] = lab ? SECT : !strcmp(pfx, "cScale") ? SEC : SECD;
-    const char *def = tab[i % countof(SEC)];
-    for (size_t k = 0; k < countof(TMI); k++) if (TMI[k] == i) def = tab[k];
+    size_t si = i % countof(TMI);
+    for (size_t k = 0; k < countof(TMI); k++) if (TMI[k] == i) si = k;
+    const char *def = lab ? SECT[si] : !strcmp(pfx, "cScale") ? DCFG_CSCALE[TMI[si]] : SECD[si];
     if (lab) def = i == 0 || i == 3 ? "#fff" : "#000"; /* default theme: cScaleLabel0/3 = invert(labelTextColor) */
     const char *c = dcfg_pal(pfx, i, def);
     buf_cstr(out, c);

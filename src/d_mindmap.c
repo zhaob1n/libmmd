@@ -27,11 +27,8 @@ typedef struct MNode {
 
 constexpr char CSS[] = "#mermaid .mt{font-size:16px;}#mermaid .me{fill:none;}";
 /* mermaid's default cScale and cScaleInv from slot 1 (section k uses slot k%11+1; root is the darker git0),
- * darker strokes for borders; its cScaleLabel is white on slot 3, black elsewhere */
-constexpr char SEC[][8] = {"#ffff78", "#d7ff86", "#c286ff", "#ff86ff", "#ff86c2", "#ff8686",
-                                  "#ffc286", "#c2ff86", "#86ffc2", "#86ffff", "#86c2ff"};
-constexpr char SECI[][8] = {"#ababff", "#d0b9ff", "#dcffb9", "#b9ffb9", "#b9ffdc", "#b9ffff",
-                                   "#b9dcff", "#dcb9ff", "#ffb9dc", "#ffb9b9", "#ffdcb9"};
+ * darker strokes for borders; its cScaleLabel is white on slot 3, black elsewhere.
+ * Palettes: DCFG_CSCALE[k%11+1] / DCFG_CSCALE_INV[k%11+1] in d_cfg.c. */
 constexpr char SECS[][8] = {"#cccc33", "#99cc33", "#7f33cc", "#cc33cc", "#cc3380", "#cc3333",
                                    "#cc8033", "#80cc33", "#33cc80", "#33cccc", "#337fcc"};
 constexpr unsigned MAX_DEPTH = 256; /* same cap as treeview's stack: bounds measure_sub/place recursion */
@@ -382,7 +379,7 @@ DIAG_FN(mindmap_render) {
     for (size_t i = 1; i < v.n; i++) { /* edges: cubic from parent side to child side, thinner with depth */
         const MNode *p = &V[V[i].parent], *c = &V[i];
         if (!tidy) {
-            const char *col = dcfg_pal("cScale", c->sec % countof(SEC) + 1, SEC[c->sec % countof(SEC)]); /* mermaid colours edges like their section's nodes */
+            const char *col = dcfg_pal("cScale", c->sec % (countof(DCFG_CSCALE) - 1) + 1, DCFG_CSCALE[c->sec % (countof(DCFG_CSCALE) - 1) + 1]); /* mermaid colours edges like their section's nodes */
             buf_lit(out, "<path class=\"me\" stroke=\""); buf_cstr(out, col);
             buf_lit(out, "\" stroke-width=\""); buf_num(out, fmax(2, 17 - 3.0 * c->depth)); buf_lit(out, "\" d=\"M");
             buf_pt(out, p->x, p->y); buf_ch(out, 'L'); buf_pt(out, c->x, c->y); buf_lit(out, "\"/>");
@@ -399,8 +396,8 @@ DIAG_FN(mindmap_render) {
     }
     for (size_t i = 0; i < v.n; i++) { /* mermaid genSections: .section-<sec> takes slot sec+1, the root git0 */
         const MNode *m = &V[i];
-        size_t s = m->sec % countof(SEC);
-        const char *fill = i ? dcfg_pal("cScale", s + 1, SEC[s]) : dcfg_pal("git", 0, "#0000ec");
+        size_t s = m->sec % (countof(DCFG_CSCALE) - 1);
+        const char *fill = i ? dcfg_pal("cScale", s + 1, DCFG_CSCALE[s + 1]) : dcfg_pal("git", 0, "#0000ec");
         const char *st = i ? dcfg_pal("cScalePeer", s + 1, SECS[s]) : dcfg_pal("cScalePeer", 0, "#0000a0");
         double x = m->x - m->w / 2, y = m->y - m->h / 2, w = m->w, h = m->h;
         buf_lit(out, "<g class=\"mindmap-node section-");
@@ -413,7 +410,7 @@ DIAG_FN(mindmap_render) {
         case M_DEF:
             dg_rect_fill(out, x, y, w, h, 5, nullptr, nullptr);
             buf_lit(out, "<line stroke-width=\"3\" stroke=\"");
-            buf_cstr(out, i ? dcfg_pal("cScaleInv", s + 1, SECI[s]) : dcfg_pal("cScaleInv", 0, "#ffffb9"));
+            buf_cstr(out, i ? dcfg_pal("cScaleInv", s + 1, DCFG_CSCALE_INV[s + 1]) : dcfg_pal("cScaleInv", 0, "#ffffb9"));
             buf_lit(out, "\" x1=\""); buf_num(out, x); buf_lit(out, "\" y1=\""); buf_num(out, y + h);
             buf_lit(out, "\" x2=\""); buf_num(out, x + w); buf_lit(out, "\" y2=\""); buf_num(out, y + h); buf_lit(out, "\"/>");
             break;
