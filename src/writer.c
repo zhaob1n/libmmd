@@ -148,6 +148,7 @@ static bool must_esc(const char *s, size_t i, unsigned ctx, unsigned flags) {
     case '_': /* mindmap, ER and state text is markdown: _x_ at a word edge is emphasis */
         return ctx != CC && (!i || !md_word(s[i - 1]) || !md_word(s[i + 1]));
     case '-': return ctx == CT && (s[i + 1] == '-' || s[i + 1] == '>' || s[i + 1] == '.'); /* arrow */
+    case '.': return ctx == CT && s[i + 1] == '.'; /* relation in state/class text */
     case '/': return ctx == CT && s[i + 1] == '/';                                    /* zenuml comment */
     }
     return false;
@@ -170,10 +171,12 @@ static bool put_esc(mmd_writer w[static 1], size_t at, const char *fn, const cha
         uint32_t cp = utf8_cp((const unsigned char *)s + i, k);
         if (ctx == CC) { /* mermaid's sankey CSV: printable ASCII, no entity, no %%{ directive (even quoted);
                           * it shows < > as &lt; &gt; or drops "<x" */
-            if (c >= 0x80 || c == '\t' || c == '<' || c == '>' || (c == '%' && !strncmp(s + i, "%%{", 3)) ||
+            if (c >= 0x80 || c == 0x7F || c == '\t' || c == '<' || c == '>' || (c == '%' && !strncmp(s + i, "%%{", 3)) ||
                 (c == '#' && ent_end(strnlen(s + i, 16), s + i, 0)))
                 return fail(w, at, "%s: mermaid's sankey cannot show '%.*s' (byte %zu)", fn, (int)k, s + i, i), false;
-        } else if ((i == lead && c > ' ') || (flags & W_TREE && cp >= 0x2500 && cp <= 0x257F)) {
+        } else if (c == 0x7F || (cp >= 0x80 && cp <= 0x9F)) /* DEL and C1 controls */
+            return fail(w, at, "%s: control character 0x%02x at byte %zu", fn, cp, i), false;
+        else if ((i == lead && c > ' ') || (flags & W_TREE && cp >= 0x2500 && cp <= 0x257F)) {
             buf_put(&w->b, i - run, s + run);
             buf_ch(&w->b, '#');
             buf_int(&w->b, cp);
@@ -347,6 +350,7 @@ void mmd_w_config(mmd_writer *w, const char *key, const char *value) {
     if (!live(w)) return;
     if (!key || !value) return fail(w, w->b.n, "mmd_w_config: key and value are required");
     if (!cfg_key_ok(key)) return fail(w, w->b.n, "mmd_w_config: '%s' is not a dotted config key", key);
+    if (strstr(value, "}%%")) return fail(w, w->b.n, "mmd_w_config: value cannot contain '}%%' (it would end the directive early)");
     for (const char *p = value; *p; p++)
         if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20)
             return fail(w, w->b.n, "mmd_w_config: value cannot contain quotes, backslashes or controls");
@@ -391,10 +395,12 @@ static void stmt(mmd_writer w[static 1], const char kw[static 1]) {
 }
 static void eol(mmd_writer w[static 1]) { mmd_w_raw(w, "\n"); }
 
+static bool need(mmd_writer w[static 1], const char *fn, const char *what, const char *s); /* defined below */
+
 void mmd_xy_begin(mmd_writer *w, const char *title, bool horizontal) {
     if (!live(w)) return;
     begin(w, horizontal ? "xychart horizontal" : "xychart");
-    if (title) {
+    if (title && need(w, "mmd_xy_begin", "title", title)) {
         stmt(w, "title ");
         mmd_w_str(w, title, 0);
     }
@@ -466,7 +472,7 @@ void mmd_xy_line(mmd_writer *w, const char *name, size_t n, const double v[n], c
 void mmd_pie_begin(mmd_writer *w, const char *title, bool show_data) {
     if (!live(w)) return;
     begin(w, show_data ? "pie showData" : "pie");
-    if (title) {
+    if (title && need(w, "mmd_pie_begin", "title", title)) {
         stmt(w, "title ");
         mmd_w_text(w, title, 0);
     }
@@ -547,8 +553,8 @@ void mmd_flow_edge(mmd_writer *w, const char *from, const char *to, const char *
 
 /* ---- blocks, keywords and checks shared by the helpers below ---- */
 
-/* kind: what mmd_end() writes: '}' for a brace block, else "end" (and for sequence blocks, the
- * opener: 'a'lt, 'p'ar, 'c'ritical take else / and / option) */
+/* kind: what mmd_end() writes: '}' (state group) and 'E' (ER entity) both write "}", else "end"
+ * (and for sequence blocks, the opener: 'a'lt, 'p'ar, 'c'ritical take else / and / option) */
 static void open_block(mmd_writer w[static 1], char kind) {
     if (w->nopen == sizeof w->open) return fail(w, w->b.n, "blocks nested deeper than %zu", sizeof w->open);
     w->open[w->nopen++] = kind;
@@ -558,7 +564,7 @@ void mmd_end(mmd_writer *w) {
     if (!live(w)) return;
     if (!w->nopen) return fail(w, w->b.n, "mmd_end: no block is open");
     char k = w->open[--w->nopen];
-    stmt(w, k == '}' ? "}" : "end");
+    stmt(w, k == '}' || k == 'E' ? "}" : "end");
     eol(w);
 }
 
@@ -770,17 +776,17 @@ static void state_id(mmd_writer w[static 1], const char *id) {
     mmd_w_id(w, id);
 }
 
-static bool dir_ok(mmd_writer w[static 1], const char *fn, const char *dir, bool td) {
-    static const char *const DIRS[] = {"TB", "BT", "LR", "RL", "TD"};
+static bool dir_ok(mmd_writer w[static 1], const char *fn, const char *dir) {
+    static const char *const DIRS[] = {"TB", "BT", "LR", "RL"};
     size_t k = 0;
-    while (k < countof(DIRS) - !td && strcmp(DIRS[k], dir)) k++;
-    if (k < countof(DIRS) - !td) return true;
-    fail(w, w->b.n, "%s: direction must be TB, BT, LR or RL%s", fn, td ? " (or TD)" : "");
+    while (k < countof(DIRS) && strcmp(DIRS[k], dir)) k++;
+    if (k < countof(DIRS)) return true;
+    fail(w, w->b.n, "%s: direction must be TB, BT, LR or RL", fn);
     return false;
 }
 
 void mmd_state_begin(mmd_writer *w, const char *dir) {
-    if (!live(w) || (dir && !dir_ok(w, "mmd_state_begin", dir, false))) return;
+    if (!live(w) || (dir && !dir_ok(w, "mmd_state_begin", dir))) return;
     begin(w, "stateDiagram-v2");
     if (dir) stmt(w, "direction "), mmd_w_raw(w, dir);
     eol(w);
@@ -919,14 +925,16 @@ static const struct {
 };
 
 static bool line_kw(const mmd_writer w[static 1], const char *s) {
-    /* the header: first word of the first line that is not blank, a %% comment or --- front matter */
+    /* the header: first word of the first line that is not blank, a %% comment or directive, or --- front matter */
     const char *p = w->b.p, *e = p + w->b.n;
-    bool fm = false;
+    bool fm = false, dir = false; /* inside a multi-line %%{ … }%% directive */
     while (p < e) {
         const char *nl = memchr(p, '\n', (size_t)(e - p)), *q = p;
         if (!nl) nl = e;
         while (q < nl && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
-        if (nl - q >= 3 && !memcmp(q, "---", 3)) fm = !fm;
+        if (dir) { if (memmem(q, (size_t)(nl - q), "}%%", 3)) dir = false; }
+        else if (nl - q >= 3 && !memcmp(q, "---", 3)) fm = !fm;
+        else if (!fm && nl - q >= 3 && !memcmp(q, "%%{", 3)) { if (!memmem(q + 3, (size_t)(nl - q - 3), "}%%", 3)) dir = true; }
         else if (!fm && q < nl && !(nl - q >= 2 && q[0] == '%' && q[1] == '%')) {
             size_t n = 0;
             while (q + n < nl && q[n] != ' ' && q[n] != '\t' && q[n] != '\r') n++;
@@ -988,7 +996,7 @@ void mmd_er_entity(mmd_writer *w, const char *name, const char *alias) {
     }
     mmd_w_raw(w, " {");
     eol(w);
-    open_block(w, '}');
+    open_block(w, 'E'); /* distinct from a state group's '}': mmd_er_attr() checks for this */
 }
 
 /* an attribute type or name: mermaid's ATTRIBUTE_WORD, and not a key */
@@ -997,8 +1005,14 @@ static void er_word(mmd_writer w[static 1], const char *what, const char *s) {
     size_t n = strlen(s);
     unsigned char c0 = (unsigned char)s[0];
     bool ok = n && !HAS_KW(s, KEYS, true) && (c0 == '*' || (is_word(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80);
-    for (size_t i = 1; ok && i < n; i++)
-        ok = is_word((unsigned char)s[i]) || strchr("-[]().,*", s[i]) || (unsigned char)s[i] >= 0x80;
+    for (size_t i = 0; ok && i < n;) { /* per code point: a stray >= 0x80 byte is not a word */
+        unsigned char c = (unsigned char)s[i];
+        size_t k = c >= 0x80 ? utf8_len((const unsigned char *)s + i) : 1;
+        uint32_t cp = k ? utf8_cp((const unsigned char *)s + i, k) : 0;
+        ok = k && cp != 0x7F && !(cp >= 0x80 && cp <= 0x9F) &&
+             (i ? (c >= 0x80 || is_word(c) || strchr("-[]().,*", (char)c)) : (c0 == '*' || (is_word(c0) && (unsigned)(c0 - '0') >= 10u) || c0 >= 0x80));
+        i += k ? k : 1;
+    }
     if (!ok) return fail(w, w->b.n, "mmd_er_attr: '%s' is not an attribute %s ([A-Za-z_*] then [A-Za-z0-9_*.,()[]-])", s, what);
     mmd_w_raw(w, s);
 }
@@ -1006,7 +1020,7 @@ static void er_word(mmd_writer w[static 1], const char *what, const char *s) {
 void mmd_er_attr(mmd_writer *w, const char *type, const char *name, unsigned keys, const char *comment) {
     static const char *const KEY[] = {"PK", "FK", "UK"};
     if (!live(w)) return;
-    if (!w->nopen || w->open[w->nopen - 1] != '}') return fail(w, w->b.n, "mmd_er_attr: outside mmd_er_entity()");
+    if (!w->nopen || w->open[w->nopen - 1] != 'E') return fail(w, w->b.n, "mmd_er_attr: outside mmd_er_entity()");
     if (keys >> countof(KEY)) return fail(w, w->b.n, "mmd_er_attr: unknown keys 0x%x", keys);
     stmt(w, "");
     er_word(w, "type", type);
