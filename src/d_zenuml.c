@@ -18,7 +18,7 @@
 #include "text.h"
 
 enum { IC_NONE, IC_ACTOR, IC_BOUNDARY, IC_CONTROL, IC_ENTITY, IC_DB, IC_COLL, IC_QUEUE };
-typedef struct Part { Str name, label; uint8_t icon; bool used; int32_t create_ev; double x, w, y; } Part;
+typedef struct Part { Str name, label; uint8_t icon; bool used; double x, w, y; } Part;
 
 enum { E_MSG, E_FRAG, E_SEC, E_END, E_ACT_END };
 enum { M_SYNC, M_ASYNC, M_RET, M_CREATE };
@@ -32,7 +32,7 @@ typedef struct Ev {
 } Ev;
 
 enum { BK_CALL, BK_CTRL, BK_NONE };
-typedef struct Blk { uint8_t kind; bool returned; int32_t callee, caller, ev; Str ret, num; int cnt; } Blk;
+typedef struct Blk { uint8_t kind; int32_t callee, caller, ev; Str ret, num; int cnt; } Blk;
 
 /* Consecutive `//` lines form one multi-line comment; `**bold**` markers are dropped. */
 static Str cm_join(Arena a[static 1], Str prev, Str cm, bool oom[static 1]) {
@@ -77,9 +77,6 @@ typedef struct ZT {
     Str title, comment;
 } ZT;
 
-static bool idch(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (unsigned char)c >= 0x80; }
-
-
 static int32_t part(ZT z[static 1], Str name, uint8_t icon) {
     name = dg_unquote(name, true);
     for (size_t i = 1; i < z->P.n; i++)
@@ -87,7 +84,7 @@ static int32_t part(ZT z[static 1], Str name, uint8_t icon) {
             if (icon) z->P.v[i].icon = icon;
             return (int32_t)i;
         }
-    if (z->P.n > 4096 || !VEC_PUSH(z->a, &z->P, (Part){.name = name, .label = name, .icon = icon, .used = true, .create_ev = -1})) {
+    if (z->P.n > 4096 || !VEC_PUSH(z->a, &z->P, (Part){.name = name, .label = name, .icon = icon, .used = true})) {
         z->oom = true;
         return 0;
     }
@@ -166,7 +163,7 @@ static void close_block(ZT z[static 1]) {
 }
 
 static bool kw(Str s, Str k, Str rest[static 1]) {
-    if (!str_starts(s, k) || (s.n > k.n && idch(s.p[k.n]))) return false;
+    if (!str_starts(s, k) || (s.n > k.n && scan_id(s.n, s.p, k.n) > k.n)) return false;
     *rest = str_trim((Str){.p = s.p + k.n, .n = s.n - k.n});
     return true;
 }
@@ -231,7 +228,6 @@ static void stmt(ZT z[static 1], Str s, bool block) {
         for (size_t i = z->sp; i-- > 0;)
             if (z->st[i].kind == BK_CALL) {
                 to = z->st[i].caller;
-                if (i == z->sp - 1) z->st[i].returned = true;
                 break;
             }
         msg(z, M_RET, from, to, r, next_num(z), false);
@@ -239,7 +235,7 @@ static void stmt(ZT z[static 1], Str s, bool block) {
     }
     if (s.p[0] == '@') { /* @Actor A, @Database "B", @Starter(A) */
         Str t = {.p = s.p + 1, .n = 0};
-        while (t.n + 1 < s.n && idch(s.p[1 + t.n])) t.n++;
+        t.n = scan_id(s.n, s.p, 1) - 1;
         Str nm = str_trim((Str){.p = t.p + t.n, .n = s.n - 1 - t.n});
         if (str_eq(t, S("Starter"))) { z->starter = part(z, paren(nm), 0); z->P.v[0].used = false; return; }
         static const struct { Str z; uint8_t ic; } TY[] = {
@@ -256,7 +252,7 @@ static void stmt(ZT z[static 1], Str s, bool block) {
     Str assign = {};
     {
         size_t i = 0;
-        while (i < s.n && (idch(s.p[i]) || s.p[i] == ' ' || s.p[i] == '<' || s.p[i] == '>' || s.p[i] == ',')) i++;
+        while (i < s.n) { size_t e = scan_id(s.n, s.p, i); if (e > i) i = e; else if (s.p[i] == ' ' || s.p[i] == '<' || s.p[i] == '>' || s.p[i] == ',') i++; else break; }
         if (i < s.n && s.p[i] == '=' && (i + 1 >= s.n || s.p[i + 1] != '=')) {
             Str lhs = str_trim((Str){.p = s.p, .n = i});
             const char *sp = nullptr; /* "Type var = ..." -> var */
@@ -282,7 +278,7 @@ static void stmt(ZT z[static 1], Str s, bool block) {
     if (s.n && (s.p[0] == '"' || s.p[0] == '\'')) {
         const char *q = memchr(s.p + 1, s.p[0], s.n - 1);
         i = q ? (size_t)(q - s.p) + 1 : s.n;
-    } else while (i < s.n && idch(s.p[i])) i++;
+    } else i = scan_id(s.n, s.p, i);
     Str target = {.p = s.p, .n = i};
     Str tail = str_trim((Str){.p = s.p + i, .n = s.n - i});
     if (!target.n) return;
@@ -305,14 +301,12 @@ static void stmt(ZT z[static 1], Str s, bool block) {
         t = part(z, assign.n ? ZCAT(z, assign, S(":")) : (Str){}, 0); /* placeholder name, fixed below */
         Part *p = &z->P.v[t];
         p->name = assign.n ? assign : dg_unquote(target, true);
-        p->label = assign.n ? ZCAT(z, assign) : dg_unquote(target, true);
         if (assign.n) {
             char *q = ANEW(z->a, char, assign.n + 1 + target.n);
             if (!q) { z->oom = true; return; }
             memcpy(q, assign.p, assign.n); q[assign.n] = ':'; memcpy(q + assign.n + 1, target.p, target.n);
             p->label = (Str){.p = q, .n = assign.n + 1 + target.n};
-        }
-        p->create_ev = (int32_t)z->E.n;
+        } else p->label = dg_unquote(target, true);
         Str args = paren(tail);
         label = args.n ? ZCAT(z, S("« "), args, S(" »")) : S("«create»");
         mk = M_CREATE;
@@ -419,7 +413,7 @@ static void arrow(Buf o[static 1], double x1, double x2, double y, uint8_t mk) {
 
 DIAG_FN(zenuml_render) {
     ZT z = {.a = a, .starter = -1};
-    if (!VEC_PUSH(a, &z.P, (Part){.icon = IC_ACTOR, .create_ev = -1})) return MMD_ERR_NOMEM;
+    if (!VEC_PUSH(a, &z.P, (Part){.icon = IC_ACTOR})) return MMD_ERR_NOMEM;
     size_t i = off;
     while (i < n && src[i] != '\n') i++; /* header line */
     size_t s0 = i;

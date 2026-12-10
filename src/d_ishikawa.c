@@ -144,7 +144,8 @@ DIAG_FN(ishikawa_render) {
         while (sn > 1 && lev[sn - 1] >= l) sn--;
         nd.par = stk[sn - 1];
         if (!VEC_PUSH(a, &nv, nd)) return MMD_ERR_NOMEM;
-        if (sn < MAXD) stk[sn] = (int32_t)(nv.n - 1), lev[sn++] = l;
+        if (sn >= MAXD) return diag_fail(err_off, msg, lo, "ishikawa too deep");
+        stk[sn] = (int32_t)(nv.n - 1), lev[sn++] = l;
     }
     if (!nv.n) return diag_fail(err_off, msg, off, "ishikawa needs an effect line");
     size_t N = nv.n;
