@@ -2,6 +2,7 @@
  * g.nodes()/children() and undirected-tree neighbour lists put array-index keys first (ascending)
  * then insertion order; edge lists keep insertion order; _.minBy/_.find keep the first hit. */
 #include "drank.h"
+#include "sort.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,7 @@ static int cmp_u64pair(const void *x, const void *y) {
 }
 
 /* neighbour CSR of the tree: preds (smaller id) then succs, each integer keys first then key insertion */
-static void t_neighbors(RG g[static 1]) {
+static bool t_neighbors(RG g[static 1]) {
     size_t M = g->M;
     memset(g->nboff, 0, (M + 2) * sizeof *g->nboff);
     for (size_t t = 0; t < g->nte; t++)
@@ -90,20 +91,24 @@ static void t_neighbors(RG g[static 1]) {
     }
     for (size_t v = 0; v < M; v++) {
         uint32_t a = g->nboff[v], n = g->nboff[v + 1] - a;
-        if (n > 16) { qsort(g->nbk + 2 * a, n, 2 * sizeof(uint64_t), cmp_u64pair); continue; }
-        uint64_t *q = g->nbk + 2 * a; /* stable insertion sort on the first word (glibc's qsort is a stable merge) */
-        for (uint32_t i = 1; i < n; i++) {
+        uint64_t *q = g->nbk + 2 * a;
+        if (n > 16) { /* key words are distinct within a list (an ikey, or (1<<40)+edge), so ties never reach word 2 */
+            if (!sort_stable(q, n, 2 * sizeof(uint64_t), cmp_u64pair)) return false;
+            continue;
+        }
+        for (uint32_t i = 1; i < n; i++) { /* typed insertion on the first word: through cmp_u64pair it costs small graphs 1.4% */
             uint64_t k0 = q[2 * i], k1 = q[2 * i + 1];
             uint32_t j = i;
             for (; j && q[2 * j - 2] > k0; j--) q[2 * j] = q[2 * j - 2], q[2 * j + 1] = q[2 * j - 1];
             q[2 * j] = k0, q[2 * j + 1] = k1;
         }
     }
+    return true;
 }
 
 /* initLowLimValues(t, t.nodes()[0]) + postorder; sets par/pe */
-static void lowlim(RG g[static 1]) {
-    t_neighbors(g);
+static bool lowlim(RG g[static 1]) {
+    if (!t_neighbors(g)) return false;
     t_nodes(g, g->post); /* temp: root = first */
     uint32_t root = g->post[0];
     size_t M = g->M, sp = 0, np = 0;
@@ -128,6 +133,7 @@ static void lowlim(RG g[static 1]) {
         g->par[w] = (int32_t)v, g->pe[w] = (int32_t)t;
         g->stk[sp] = w, g->sit[sp] = g->nboff[w], sp++;
     }
+    return true;
 }
 
 static void cut_one(RG g[static 1], uint32_t c) {
@@ -272,7 +278,7 @@ static void ft_add(RG g[static 1], uint32_t *nout, uint32_t v) {
         if (qt != M) return false; /* cycle */
     }
     if (!feasible_tree(g, g->post)) return false;
-    lowlim(g);
+    if (!lowlim(g)) return false;
     cutvalues(g);
     memset(g->acnt, 0, M * sizeof *g->acnt);
     for (size_t t = 0; t < g->nte; t++)
@@ -433,7 +439,7 @@ bool dagre_rank(Arena A[restrict static 1], const DRankIn in[restrict static 1],
     NameIx *byname = ANEW(A, NameIx, M + 1);
     if (!byname) return false;
     for (size_t i = 0; i < M; i++) byname[i] = (NameIx){nm[i], (uint32_t)i};
-    qsort(byname, M, sizeof *byname, name_cmp);
+    if (!sort_stable(byname, M, sizeof *byname, name_cmp)) return false;
     for (size_t i = 0; i < M; i++) sord[byname[i].i] = (uint32_t)i;
     g.key = key, g.sord = sord;
     /* simplify: merge multi-edges (weight sum, minlen max), first-occurrence order */

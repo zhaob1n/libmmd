@@ -1,6 +1,7 @@
 #include "dgraph.h"
 #include "rich.h"
 #include "dcfg.h"
+#include "sort.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -493,7 +494,7 @@ double *dg_ports(const Graph g[static 1]) {
         pe[m++] = (PortEnd){t, (int8_t)(vert ? (A.y > B.y) : (A.x > B.x)), vert ? A.x : A.y, (uint32_t)(2 * e + 1)};
         pe[m - 2].side += vert ? 0 : 2, pe[m - 1].side += vert ? 0 : 2;
     }
-    qsort(pe, m, sizeof *pe, port_cmp);
+    if (!sort_stable(pe, m, sizeof *pe, port_cmp)) return nullptr;
     for (size_t i = 0, j; i < m; i = j) {
         for (j = i + 1; j < m && pe[j].v == pe[i].v && pe[j].side == pe[i].side; j++) {}
         size_t k = j - i;

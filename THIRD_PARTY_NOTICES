@@ -17,3 +17,8 @@ simple-icons
   https://creativecommons.org/publicdomain/zero/1.0/
   Brand icons may be trademarks of their respective owners; their use here
   does not imply endorsement.
+
+fluxsort / quadsort
+  src/sort.c is fluxsort 1.2.1.3 over quadsort 1.2.1.3 by Igor van den Hoven
+  (https://github.com/scandum/fluxsort), public domain. The upstream
+  algorithm and comments are kept apart from renaming and local cleanups.
