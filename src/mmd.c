@@ -106,7 +106,6 @@ static mmd_status render_c(Arena ap[static 1], Buf bp[static 1], DThemeMemo *mem
     if (kw.n > 1 && kw.p[kw.n - 1] == ':') kw.n--; /* "gitGraph:" */
 
     Arena arena = *ap;
-    arena.oom = false;
     Buf b = *bp;
     b.n = 0;
     b.oom = false;

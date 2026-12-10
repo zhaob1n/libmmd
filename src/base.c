@@ -54,9 +54,10 @@ void *arena_grow(Arena a[static 1], void *old, size_t cap[static 1], size_t elem
 #ifdef MMD_FAULT_INJECT
     if (mmd_fault_inject()) return a->oom = true, nullptr;
 #endif
-    size_t ncap = *cap ? *cap * 2 : 8;
-    size_t oldb = *cap * elem, newb = 0;
-    if (ckd_mul(&newb, ncap, elem)) return a->oom = true, nullptr;
+    size_t ncap = 0;
+    if (*cap ? ckd_mul(&ncap, *cap, 2) : (ncap = 8, false)) return a->oom = true, nullptr;
+    size_t oldb = 0, newb = 0;
+    if (ckd_mul(&oldb, *cap, elem) || ckd_mul(&newb, ncap, elem)) return a->oom = true, nullptr;
     ArenaBlock *b = a->head;
     /* in-place growth if old is the most recent allocation */
     if (old && old == a->last && b) {
@@ -88,6 +89,7 @@ void arena_free(Arena a[static 1]) {
 
 void arena_reset(Arena a[static 1]) {
     ArenaBlock *b = a->head;
+    a->oom = false; /* both paths below start clean: a failed allocation must not stick across a reset */
     if (!b) return;
     size_t total = 0;
     unsigned nb = 0;
@@ -130,8 +132,8 @@ Str str_cat(Arena a[static 1], size_t n, const Str parts[static n]) {
 
 bool buf_reserve_slow(Buf b[static 1], size_t extra) {
     if (b->oom) return false;
-    size_t need = 0;
-    if (ckd_add(&need, b->n, extra + 1)) goto fail;
+    size_t need = 0, plus1 = 0;
+    if (ckd_add(&plus1, extra, 1) || ckd_add(&need, b->n, plus1)) goto fail; /* +1: room for the terminator */
     size_t ncap = b->cap ? b->cap : 4096;
     while (ncap < need) {
         if (ckd_mul(&ncap, ncap, 2)) goto fail;
@@ -566,6 +568,11 @@ uint32_t ent_lookup(size_t n, const char s[static n]) {
     }
     return 0;
 }
+/* XML 1.0 Char production */
+static inline bool xml_char(uint32_t cp) {
+    return cp == 0x9 || cp == 0xA || cp == 0xD || (cp >= 0x20 && cp <= 0xD7FF) || (cp >= 0xE000 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0x10FFFF);
+}
 
 void buf_xml(Buf b[restrict static 1], Str s) {
     size_t i = 0, run = 0;
@@ -584,13 +591,19 @@ void buf_xml(Buf b[restrict static 1], Str s) {
             /* mermaid entity: #name; or #123; */
             size_t j = ent_end(s.n, s.p, i);
             if (j) {
+                uint32_t cp = 0;
+                if ((unsigned)(s.p[i + 1] - '0') < 10u) { /* #123;: all digits and a legal XML code point, else literal */
+                    uint64_t v = 0;
+                    bool ok = true;
+                    for (size_t k = i + 1; k < j; k++) {
+                        unsigned d = (unsigned)(s.p[k] - '0');
+                        if (d > 9 || (v = v * 10 + d) > 0x10FFFF) { ok = false; break; }
+                    }
+                    if (ok && xml_char((uint32_t)v)) cp = (uint32_t)v;
+                } else cp = ent_lookup(j - i - 1, s.p + i + 1);
                 buf_put(b, i - run, s.p + run);
-                if ((unsigned)(s.p[i + 1] - '0') < 10u) {
-                    buf_lit(b, "&#");
-                    buf_put(b, j - i, s.p + i + 1);
-                } else {
-                    uint32_t cp = ent_lookup(j - i - 1, s.p + i + 1);
-                    if (!cp) { buf_put(b, j - i + 1, s.p + i); i = j + 1; run = i; continue; } /* unknown: literal */
+                if (!cp) buf_put(b, j - i + 1, s.p + i); /* unknown/invalid: literal */
+                else {
                     char nb[16];
                     int k = snprintf(nb, sizeof nb, "&#%u;", (unsigned)cp);
                     buf_put(b, (size_t)k, nb);

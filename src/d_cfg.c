@@ -367,7 +367,6 @@ static const MTheme *memo_theme(DThemeMemo m[static 1], MThemeId id, size_t n, c
     }
     m->t = nullptr;
     arena_reset(&m->a);
-    m->a.oom = false;
     Str *k = ANEW(&m->a, Str, n), *v = ANEW(&m->a, Str, n);
     for (size_t i = 0; k && v && i < n; i++) k[i] = arena_strdup(&m->a, ks[i]), v[i] = arena_strdup(&m->a, vs[i]);
     const MTheme *t = k && v && !m->a.oom ? mtheme_new(&m->a, id, n, k, v) : nullptr;
