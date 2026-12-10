@@ -8,6 +8,7 @@
 
 #include "dgraph.h"
 #include "diagrams.h"
+#include "sort.h"
 #include "text.h"
 
 enum { BS_RECT, BS_ROUND, BS_STADIUM, BS_CIRCLE, BS_CYL, BS_DIAMOND, BS_HEX, BS_SUB, BS_ASYM, BS_PARA, BS_PARA_L, BS_TRAP, BS_TRAPI,
@@ -24,6 +25,18 @@ typedef struct Blk {
 } Blk;
 typedef struct BEdge { uint32_t a, b; Str label; bool arrow, arrow_s; } BEdge;
 typedef VEC(Blk) BlkVec;
+typedef VEC(Str) StrVec;
+typedef VEC(uint32_t) U32Vec;
+/* id -> blk index, in find()'s two passes: plain blocks first, then groups (spaces unindexed) */
+typedef struct BlkIdx {
+    StrIdx n, g;
+    StrVec nk, gk;
+    U32Vec nm, gm;
+} BlkIdx;
+static bool idx_put(Arena a[static 1], StrIdx s[static 1], StrVec k[static 1], U32Vec m[static 1], Str id, uint32_t i) {
+    size_t at = k->n;
+    return VEC_PUSH(a, k, id) && VEC_PUSH(a, m, i) && stridx_add(a, s, k->v, at);
+}
 
 constexpr double GAP = 8; /* mermaid block.padding */
 constexpr double PAD = 8;
@@ -36,9 +49,7 @@ constexpr char DEFS[] =
     "<marker id=\"blk-as\" viewBox=\"0 0 10 10\" refX=\"1\" refY=\"5\" markerWidth=\"10\" markerHeight=\"10\" markerUnits=\"userSpaceOnUse\" orient=\"auto\">"
     "<path d=\"M10,0 L0,5 L10,10 z\" fill=\"#333\"/></marker></defs>";
 
-static bool isid(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (unsigned char)c >= 0x80; }
-
-static uint32_t add_blk(Arena a[static 1], BlkVec v[static 1], uint32_t parent, Blk b) {
+static uint32_t add_blk(Arena a[static 1], BlkVec v[static 1], BlkIdx ix[static 1], uint32_t parent, Blk b) {
     b.parent = parent, b.first = b.last = b.next = UINT32_MAX;
     if (!VEC_PUSH(a, v, b)) return UINT32_MAX;
     uint32_t i = (uint32_t)(v->n - 1);
@@ -47,6 +58,8 @@ static uint32_t add_blk(Arena a[static 1], BlkVec v[static 1], uint32_t parent, 
         if (p->last == UINT32_MAX) p->first = i; else v->v[p->last].next = i;
         p->last = i;
     }
+    if (!b.space && !idx_put(a, b.group ? &ix->g : &ix->n, b.group ? &ix->gk : &ix->nk, b.group ? &ix->gm : &ix->nm, b.id, i))
+        return UINT32_MAX;
     return i;
 }
 
@@ -57,7 +70,7 @@ static void sp(P p[static 1]) { while (p->i < p->n && is_sp(p->s[p->i])) p->i++;
 [[nodiscard]] static bool node_tok(P p[static 1], Str id[static 1], Str label[static 1], uint8_t shape[static 1],
                      uint32_t span[static 1], bool has_label[static 1]) {
     size_t st = p->i;
-    while (p->i < p->n && isid(p->s[p->i])) p->i++;
+    p->i = scan_id(p->n, p->s, p->i);
     if (p->i == st) return false;
     *id = (Str){.p = p->s + st, .n = p->i - st};
     *has_label = false, *shape = BS_RECT, *span = 1;
@@ -119,17 +132,18 @@ static void sp(P p[static 1]) { while (p->i < p->n && is_sp(p->s[p->i])) p->i++;
         p->i++;
         size_t ds = p->i;
         unsigned v = 0;
-        while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9' && v < 1000) v = v * 10 + (unsigned)(p->s[p->i++] - '0');
+        while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (v < 1000) v = v * 10 + (unsigned)(p->s[p->i] - '0'); p->i++; }
         if (p->i == ds || !v) return false;
         *span = v > 64 ? 64 : v;
     }
     return true;
 }
 
-static uint32_t find(const BlkVec v[static 1], Str id) {
-    for (size_t i = 0; i < v->n; i++) if (!v->v[i].space && !v->v[i].group && str_eq(v->v[i].id, id)) return (uint32_t)i;
-    for (size_t i = 0; i < v->n; i++) if (v->v[i].group && str_eq(v->v[i].id, id)) return (uint32_t)i;
-    return UINT32_MAX;
+static uint32_t find(const BlkIdx ix[static 1], Str id) {
+    int32_t r = stridx_find(&ix->n, ix->nk.v, id);
+    if (r >= 0) return ix->nm.v[r];
+    r = stridx_find(&ix->g, ix->gk.v, id);
+    return r >= 0 ? ix->gm.v[r] : UINT32_MAX;
 }
 
 static uint32_t group_cols(const Blk *B, const Blk g[static 1]) {
@@ -138,7 +152,6 @@ static uint32_t group_cols(const Blk *B, const Blk g[static 1]) {
     for (uint32_t c = g->first; c != UINT32_MAX; c = B[c].next) t += B[c].span;
     return t ? t : 1;
 }
-
 /* rows needed and per-child (row, col) via flow placement */
 static uint32_t flow(Blk *B, const Blk g[static 1], uint32_t cols, uint32_t *rc, uint32_t *cc) {
     uint32_t r = 0, c = 0;
@@ -152,12 +165,9 @@ static uint32_t flow(Blk *B, const Blk g[static 1], uint32_t cols, uint32_t *rc,
 }
 
 static bool in_list(Str ids, Str id) {
-    while (ids.n) {
-        const char *c = memchr(ids.p, ',', ids.n);
-        Str one = str_trim((Str){.p = ids.p, .n = c ? (size_t)(c - ids.p) : ids.n});
+    Str lst = ids, one;
+    while (str_next_item(&lst, ',', &one))
         if (str_eq(one, id)) return true;
-        ids = c ? (Str){.p = c + 1, .n = ids.n - (size_t)(c + 1 - ids.p)} : (Str){};
-    }
     return false;
 }
 /* css for node id from `class ids cls` + `classDef cls css` and `style id css` (style wins: it comes last) */
@@ -269,7 +279,7 @@ static unsigned q_hits(const Blk *B, size_t nb, const Blk *s, const Blk *t, doub
         if (px < B[0].x || px > B[0].x + B[0].w || py < B[0].y || py > B[0].y + B[0].h) h += 2; /* would be clipped */
         for (size_t j = 1; j < nb; j++) {
             const Blk *o = &B[j];
-            if (o->group || o->w <= 0 || o == s || o == t) continue;
+            if (o->group || o->space || o->w <= 0 || o == s || o == t) continue;
             if (px > o->x - 4 && px < o->x + o->w + 4 && py > o->y - 4 && py < o->y + o->h + 4) h++;
         }
     }
@@ -280,9 +290,8 @@ static bool obstacle(const Blk o[static 1], const Blk *s, const Blk *t) { return
 static bool in_rect(const Blk o[static 1], double x, double y, double m) {
     return x > o->x + m && x < o->x + o->w - m && y > o->y + m && y < o->y + o->h - m;
 }
-static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static size_t uniq(double *v, size_t n) {
-    qsort(v, n, sizeof *v, dcmp);
+    if (!sort_stable(v, n, sizeof *v, cmp_double)) return 0; /* 8-byte elements sort in place: cannot fail */
     size_t k = 0;
     for (size_t i = 0; i < n; i++) if (!k || v[i] - v[k - 1] > 0.5) v[k++] = v[i];
     return k;
@@ -424,9 +433,10 @@ DIAG_FN(block_render) {
     size_t lo;
     if (!dg_next_line(&it, &line, &lo)) return diag_fail(err_off, msg, off, "empty block diagram");
     BlkVec bv = {};
+    BlkIdx bi = {};
     VEC(BEdge) ev = {};
     VEC(Str) sv = {}; /* classDef / class / style lines, resolved when drawing */
-    if (add_blk(a, &bv, UINT32_MAX, (Blk){.cols = -1, .span = 1, .group = true}) == UINT32_MAX) return MMD_ERR_NOMEM;
+    if (add_blk(a, &bv, &bi, UINT32_MAX, (Blk){.cols = -1, .span = 1, .group = true}) == UINT32_MAX) return MMD_ERR_NOMEM;
     uint32_t cur = 0;
     unsigned depth = 0;
     while (dg_next_line(&it, &line, &lo)) {
@@ -439,7 +449,7 @@ DIAG_FN(block_render) {
         while (sp(&p), p.i < p.n) {
             Str rest = {.p = p.s + p.i, .n = p.n - p.i};
             size_t eo = lo + (size_t)(rest.p - line.p);
-            bool wend = p.i + 3 == p.n || (p.i + 3 < p.n && !isid(p.s[p.i + 3]));
+            bool wend = p.i + 3 == p.n || (p.i + 3 < p.n && scan_id(p.n, p.s, p.i + 3) == p.i + 3);
             if (str_starts(rest, S("end")) && wend) {
                 if (!depth) return diag_fail(err_off, msg, eo, "'end' without block");
                 depth--, cur = bv.v[cur].parent, p.i += 3, prev = UINT32_MAX;
@@ -464,7 +474,7 @@ DIAG_FN(block_render) {
                     if (!node_tok(&p, &g.id, &g.label, &g.shape, &g.span, &hl)) return diag_fail(err_off, msg, eo, "bad block header");
                 }
                 if (depth >= 32) return diag_fail(err_off, msg, eo, "blocks nested too deeply");
-                uint32_t gi = add_blk(a, &bv, cur, g);
+                uint32_t gi = add_blk(a, &bv, &bi, cur, g);
                 if (gi == UINT32_MAX) return MMD_ERR_NOMEM;
                 cur = gi, depth++, prev = UINT32_MAX;
                 continue;
@@ -476,18 +486,18 @@ DIAG_FN(block_render) {
                     p.i++;
                     unsigned v = 0;
                     size_t ds = p.i;
-                    while (p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9' && v < 1000) v = v * 10 + (unsigned)(p.s[p.i++] - '0');
+                    while (p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9') { if (v < 1000) v = v * 10 + (unsigned)(p.s[p.i] - '0'); p.i++; }
                     if (p.i == ds || !v) return diag_fail(err_off, msg, eo, "bad space width");
                     s = v > 64 ? 64 : v;
                 }
-                if (add_blk(a, &bv, cur, (Blk){.span = s, .space = true}) == UINT32_MAX) return MMD_ERR_NOMEM;
+                if (add_blk(a, &bv, &bi, cur, (Blk){.span = s, .space = true}) == UINT32_MAX) return MMD_ERR_NOMEM;
                 prev = UINT32_MAX;
                 continue;
             }
             /* edge continuation */
             if (prev != UINT32_MAX && p.i + 1 < p.n && strchr("-=.<", p.s[p.i])) {
                 size_t as = p.i;
-                while (p.i < p.n && strchr("-=.<>ox", p.s[p.i]) && !(p.s[p.i] == 'o' || p.s[p.i] == 'x' ? isid(p.i + 1 < p.n ? p.s[p.i + 1] : ' ') : false)) p.i++;
+                while (p.i < p.n && strchr("-=.<>ox", p.s[p.i]) && !(p.s[p.i] == 'o' || p.s[p.i] == 'x' ? p.i + 1 < p.n && scan_id(p.n, p.s, p.i + 1) > p.i + 1 : false)) p.i++;
                 Str ar = {.p = p.s + as, .n = p.i - as}, lab = {};
                 sp(&p);
                 if (ar.n == 2 && p.i < p.n && p.s[p.i] == '"') { /* -- "label" --> */
@@ -514,8 +524,8 @@ DIAG_FN(block_render) {
                 bool hl;
                 size_t ts = p.i;
                 if (!node_tok(&p, &id, &label, &shape, &span, &hl)) return diag_fail(err_off, msg, lo + ts, "expected edge target");
-                uint32_t t = find(&bv, id);
-                if (t == UINT32_MAX && (t = add_blk(a, &bv, cur, (Blk){.id = id, .label = hl ? label : id, .shape = shape, .span = span})) == UINT32_MAX) return MMD_ERR_NOMEM;
+                uint32_t t = find(&bi, id);
+                if (t == UINT32_MAX && (t = add_blk(a, &bv, &bi, cur, (Blk){.id = id, .label = hl ? label : id, .shape = shape, .span = span})) == UINT32_MAX) return MMD_ERR_NOMEM;
                 else if (hl) bv.v[t].label = label, bv.v[t].shape = shape;
                 if (!VEC_PUSH(a, &ev, ((BEdge){.a = prev, .b = t, .label = lab, .arrow = ar.p[ar.n - 1] == '>', .arrow_s = ar.p[0] == '<'}))) return MMD_ERR_NOMEM;
                 prev = t;
@@ -526,9 +536,9 @@ DIAG_FN(block_render) {
             uint32_t span;
             bool hl;
             if (!node_tok(&p, &id, &label, &shape, &span, &hl)) return diag_fail(err_off, msg, eo, "unexpected token in block diagram");
-            uint32_t t = find(&bv, id);
+            uint32_t t = find(&bi, id);
             if (t == UINT32_MAX) {
-                if ((t = add_blk(a, &bv, cur, (Blk){.id = id, .label = hl ? label : id, .shape = shape, .span = span})) == UINT32_MAX) return MMD_ERR_NOMEM;
+                if ((t = add_blk(a, &bv, &bi, cur, (Blk){.id = id, .label = hl ? label : id, .shape = shape, .span = span})) == UINT32_MAX) return MMD_ERR_NOMEM;
             } else if (hl) bv.v[t].label = label, bv.v[t].shape = shape;
             prev = t;
         }
@@ -690,14 +700,6 @@ DIAG_FN(block_render) {
         bool bent = fabs(qx - (x0 + x1) / 2) + fabs(qy - (y0 + y1) / 2) > 0.5;
         double RP[128];
         size_t rn = !bent && hit ? gap_route(a, B, nb, s, t, RP) : 0;
-        if (rn >= 2) { /* label on the longest run */
-            double bl = -1;
-            for (size_t i = 0; i + 1 < rn; i++) {
-                double l = fabs(RP[2 * i + 2] - RP[2 * i]) + fabs(RP[2 * i + 3] - RP[2 * i + 1]);
-                if (l > bl) bl = l, x0 = RP[2 * i], y0 = RP[2 * i + 1], x1 = RP[2 * i + 2], y1 = RP[2 * i + 3];
-            }
-            qx = (x0 + x1) / 2, qy = (y0 + y1) / 2;
-        }
         buf_lit(eb, "<path class=\"be\" d=\"M");
         if (rn >= 2) {
             for (size_t i = 0; i < rn; i++)
@@ -724,7 +726,7 @@ DIAG_FN(block_render) {
                 double u = TS[k], cx = (1 - u) * (1 - u) * x0 + 2 * u * (1 - u) * qx + u * u * x1, cy = (1 - u) * (1 - u) * y0 + 2 * u * (1 - u) * qy + u * u * y1, ov = 0;
                 for (size_t j = 1; j < nb; j++) {
                     const Blk *o = &B[j];
-                    if (o->group || o->w <= 0 || o == s || o == t) continue;
+                    if (o->group || o->space || o->w <= 0 || o == s || o == t) continue;
                     double ox = fmin(cx + tw / 2 + 2, o->x + o->w) - fmax(cx - tw / 2 - 2, o->x);
                     double oy = fmin(cy + fs * 0.6, o->y + o->h) - fmax(cy - fs * 0.6, o->y);
                     if (ox > 0 && oy > 0) ov += ox * oy;
