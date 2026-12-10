@@ -10,6 +10,7 @@
 #include "dcfg.h"
 #include "diagrams.h"
 #include "text.h"
+#include "sort.h"
 
 typedef enum : uint8_t { WK_ANCHOR, WK_COMP, WK_PIPEC } WKind;
 typedef enum : uint8_t { SS_NONE, SS_BUILD, SS_BUY, SS_OUT, SS_MARKET } Strat;
@@ -23,12 +24,14 @@ typedef struct WNode {
     Strat ss;
 } WNode;
 typedef struct WLink { size_t s, t; bool dashed; uint8_t flow; /* 1 fwd 2 back 3 both */ Str label; } WLink;
-typedef struct WPipe { size_t parent; size_t first, n; } WPipe; /* pipeline components: node range */
+typedef struct WPipe { size_t parent; VEC(size_t) mem; } WPipe; /* pipeline component node indices */
 typedef struct WPt { Str s; double x, y; unsigned num; } WPt;
 
 typedef struct W {
     Arena *a;
     VEC(WNode) nodes;
+    VEC(Str) idk, labk; /* node ids / labels, the StrIdx key arrays (mirror nodes) */
+    StrIdx idix, labix;
     VEC(WLink) links;
     VEC(WPipe) pipes;
     VEC(WPt) notes, acc, dec, ann, trends; /* trends: num = node index, x = target */
@@ -76,9 +79,9 @@ static size_t find_br(Str s) {
     return s.n;
 }
 static ptrdiff_t node_find(const W w[static 1], Str name) {
-    for (size_t i = 0; i < w->nodes.n; i++) if (str_eq(w->nodes.v[i].id, name)) return (ptrdiff_t)i;
-    for (size_t i = 0; i < w->nodes.n; i++) if (str_eq(w->nodes.v[i].label, name)) return (ptrdiff_t)i;
-    return -1;
+    int32_t r = stridx_find(&w->idix, w->idk.v, name);
+    if (r >= 0) return r;
+    return stridx_find(&w->labix, w->labk.v, name);
 }
 
 /* component tail: "label [x, y]" and "(build|buy|outsource|market|inertia)" decorators */
@@ -114,11 +117,21 @@ static const char *decorators(Str r, WNode nd[static 1]) {
 /* error-message sentinel for allocation failure (compared by address) */
 static const char OOM[] = "out of memory";
 
-static const char *add_node(W w[static 1], WNode nd) {
-    ptrdiff_t e = -1;
-    for (size_t i = 0; i < w->nodes.n; i++) if (str_eq(w->nodes.v[i].id, nd.id)) e = (ptrdiff_t)i;
-    if (e >= 0) { w->nodes.v[e] = nd; return nullptr; }
-    return VEC_PUSH(w->a, &w->nodes, nd) ? nullptr : OOM;
+/* add a node, replacing in place on a duplicate id (mermaid's behaviour); *idx gets its index */
+static const char *add_node(W w[static 1], WNode nd, size_t idx[static 1]) {
+    int32_t found = stridx_find(&w->idix, w->idk.v, nd.id);
+    if (found >= 0) {
+        w->nodes.v[found] = nd;
+        w->labk.v[found] = nd.label; /* the label may have changed with the replacement */
+        if (!stridx_rebuild(w->a, &w->labix, w->labk.n, w->labk.v)) return OOM;
+        *idx = (size_t)found;
+        return nullptr;
+    }
+    if (!VEC_PUSH(w->a, &w->nodes, nd) || !VEC_PUSH(w->a, &w->idk, nd.id) || !VEC_PUSH(w->a, &w->labk, nd.label) ||
+        !stridx_add(w->a, &w->idix, w->idk.v, w->idk.n - 1) || !stridx_add(w->a, &w->labix, w->labk.v, w->labk.n - 1))
+        return OOM;
+    *idx = w->nodes.n - 1;
+    return nullptr;
 }
 
 /* link operators, longest first */
@@ -192,17 +205,12 @@ static double py(const W w[static 1], double v) { return w->height - PAD - v / 1
 constexpr double NR = 6;
 constexpr double NLO = 8;
 /* hits of segment (x0,y0)-(x1,y1) with box b (x0 y0 x1 y1), sampled */
-/* how much of segment (x0,y0)-(x1,y1) lies inside box b (Liang-Barsky); 0 when it misses */
+/* how much of segment (x0,y0)-(x1,y1) lies inside box b; 0 when it misses or only touches */
 static double seg_box_len(double x0, double y0, double x1, double y1, const double b[static 4]) {
-    double t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
-    const double P[4] = {-dx, dx, -dy, dy}, Q[4] = {x0 - b[0], b[2] - x0, y0 - b[1], b[3] - y0};
-    for (int k = 0; k < 4; k++) {
-        if (fabs(P[k]) < 1e-12) { if (Q[k] < 0) return 0; continue; }
-        double r = Q[k] / P[k];
-        if (P[k] < 0) t0 = fmax(t0, r); else t1 = fmin(t1, r);
-        if (t0 >= t1) return 0;
-    }
-    return (t1 - t0) * sqrt(dx * dx + dy * dy);
+    double t[2];
+    if (!seg_box_clip(x0, y0, x1, y1, b[0], b[1], b[2], b[3], t)) return 0;
+    double dx = x1 - x0, dy = y1 - y0;
+    return (t[1] - t[0]) * sqrt(dx * dx + dy * dy);
 }
 /* label cost of a segment crossing a box: a flat charge plus its length inside */
 static double seg_box_hits(double x0, double y0, double x1, double y1, const double b[static 4]) {
@@ -269,8 +277,14 @@ DIAG_FN(wardley_render) {
             if (!idb) return MMD_ERR_NOMEM;
             memcpy(idb, pid.p, pid.n), idb[pid.n] = '_', memcpy(idb + pid.n + 1, name.p, name.n);
             nd.id = (Str){.p = idb, .n = pid.n + 1 + name.n};
-            if ((err = add_node(&w, nd))) FAIL(err);
-            w.pipes.v[pipe].n++;
+            size_t idx;
+            if ((err = add_node(&w, nd, &idx))) FAIL(err);
+            /* a duplicate name replaced the earlier node in place (mmdc: the later
+             * position wins): it is already a member, so do not list it twice */
+            WPipe *pp = &w.pipes.v[pipe];
+            bool dup = false;
+            for (size_t k = 0; k < pp->mem.n; k++) dup |= pp->mem.v[k] == idx;
+            if (!dup && !VEC_PUSH(a, &pp->mem, idx)) return MMD_ERR_NOMEM;
             continue;
         }
         if (str_eq(kw, S("title"))) { ttl = str_trim(r); continue; }
@@ -320,7 +334,8 @@ DIAG_FN(wardley_render) {
             if (!pct(e, &nd.x) || !pct(v, &nd.y)) FAIL("coordinates must be between 0-1 or 0-100");
             const char *err = decorators(rest, &nd);
             if (err) FAIL(err);
-            if ((err = add_node(&w, nd))) FAIL(err);
+            size_t idx;
+            if ((err = add_node(&w, nd, &idx))) FAIL(err);
             continue;
         }
         if (str_eq(kw, S("pipeline"))) {
@@ -330,7 +345,7 @@ DIAG_FN(wardley_render) {
             ptrdiff_t pi = node_find(&w, nm);
             if (pi < 0) FAIL("pipeline must reference an existing component");
             w.nodes.v[pi].pparent = true;
-            if (!VEC_PUSH(a, &w.pipes, ((WPipe){.parent = (size_t)pi, .first = w.nodes.n}))) return MMD_ERR_NOMEM;
+            if (!VEC_PUSH(a, &w.pipes, ((WPipe){.parent = (size_t)pi}))) return MMD_ERR_NOMEM;
             pipe = (ptrdiff_t)w.pipes.n - 1;
             continue;
         }
@@ -430,20 +445,19 @@ DIAG_FN(wardley_render) {
         buf_lit(&pl, "<g class=\"wardley-pipeline-links\">");
         for (size_t p = 0; p < w.pipes.n; p++) {
             WPipe *pp = &w.pipes.v[p];
-            if (!pp->n) continue;
-            /* sort component indices by x (insertion sort, small) */
-            size_t *ord = ANEW(a, size_t, pp->n);
-            if (!ord) return MMD_ERR_NOMEM;
-            for (size_t k = 0; k < pp->n; k++) {
-                size_t v = pp->first + k, j = k;
-                while (j > 0 && w.nodes.v[ord[j - 1]].x > w.nodes.v[v].x) ord[j] = ord[j - 1], j--;
-                ord[j] = v;
-            }
-            for (size_t k = 0; k + 1 < pp->n; k++)
+            if (!pp->mem.n) continue;
+            /* sort component indices by x (stable) */
+            size_t *ord = ANEW(a, size_t, pp->mem.n);
+            KeyIdx *rec = ANEW(a, KeyIdx, pp->mem.n);
+            if (!ord || !rec) return MMD_ERR_NOMEM;
+            for (size_t k = 0; k < pp->mem.n; k++) rec[k] = (KeyIdx){w.nodes.v[pp->mem.v[k]].x, (uint32_t)pp->mem.v[k]};
+            if (!sort_stable(rec, pp->mem.n, sizeof *rec, key_idx_cmp)) return MMD_ERR_NOMEM;
+            for (size_t k = 0; k < pp->mem.n; k++) ord[k] = rec[k].idx;
+            for (size_t k = 0; k + 1 < pp->mem.n; k++)
                 line(&pl, w.nodes.v[ord[k]].px, w.nodes.v[ord[k]].py, w.nodes.v[ord[k + 1]].px, w.nodes.v[ord[k + 1]].py,
                      S(" class=\"wardley-pipeline-evolution-link\" stroke-width=\"1\" stroke-dasharray=\"4 4\""));
             double mn = INFINITY, mx = -INFINITY, y = 0;
-            for (size_t k = 0; k < pp->n; k++) mn = fmin(mn, w.nodes.v[pp->first + k].px), mx = fmax(mx, w.nodes.v[pp->first + k].px), y = w.nodes.v[pp->first + k].py;
+            for (size_t k = 0; k < pp->mem.n; k++) mn = fmin(mn, w.nodes.v[pp->mem.v[k]].px), mx = fmax(mx, w.nodes.v[pp->mem.v[k]].px), y = w.nodes.v[pp->mem.v[k]].py;
             double hh = NR * 4, top = y - hh / 2;
             w.nodes.v[pp->parent].px = (mn + mx) / 2, w.nodes.v[pp->parent].py = top - sq / 6;
             buf_lit(&b, "<rect class=\"wardley-pipeline-box\""); attr(&b, "x", mn - 15); attr(&b, "y", top);
@@ -512,8 +526,10 @@ DIAG_FN(wardley_render) {
             WLink *lk = &w.links.v[l];
             WNode *s = &w.nodes.v[lk->s], *t = &w.nodes.v[lk->t];
             bool skip = false;
-            for (size_t p = 0; p < w.pipes.n; p++)
-                if (w.pipes.v[p].parent == lk->t && lk->s >= w.pipes.v[p].first && lk->s < w.pipes.v[p].first + w.pipes.v[p].n) skip = true;
+            for (size_t p = 0; p < w.pipes.n && !skip; p++) {
+                if (w.pipes.v[p].parent != lk->t) continue;
+                for (size_t k = 0; k < w.pipes.v[p].mem.n; k++) skip |= w.pipes.v[p].mem.v[k] == lk->s;
+            }
             if (skip) continue;
             double dx = t->px - s->px, dy = t->py - s->py, d = sqrt(dx * dx + dy * dy);
             if (d < 1e-9) d = 1e-9; /* mermaid divides by zero here (NaN); keep finite */
@@ -639,13 +655,12 @@ DIAG_FN(wardley_render) {
         if (w.has_box) {
             /* sorted (stable) by number, only those with text */
             size_t *ord = ANEW(a, size_t, w.ann.n), m = 0;
-            if (!ord) return MMD_ERR_NOMEM;
-            for (size_t k = 0; k < w.ann.n; k++) {
-                if (!w.ann.v[k].s.n) continue;
-                size_t j = m++;
-                while (j > 0 && w.ann.v[ord[j - 1]].num > w.ann.v[k].num) ord[j] = ord[j - 1], j--;
-                ord[j] = k;
-            }
+            KeyIdx *rec = ANEW(a, KeyIdx, w.ann.n ? w.ann.n : 1);
+            if (!ord || !rec) return MMD_ERR_NOMEM;
+            for (size_t k = 0; k < w.ann.n; k++)
+                if (w.ann.v[k].s.n) rec[m++] = (KeyIdx){(double)w.ann.v[k].num, (uint32_t)k};
+            if (!sort_stable(rec, m, sizeof *rec, key_idx_cmp)) return MMD_ERR_NOMEM;
+            for (size_t k = 0; k < m; k++) ord[k] = rec[k].idx;
             if (m) {
                 double maxw = 0;
                 Str *lines = ANEW(a, Str, m);
@@ -699,8 +714,6 @@ DIAG_FN(wardley_render) {
         "<marker id=\"mermaid-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path class=\"wardley-trend-arrow\" d=\"M 0 0 L 10 5 L 0 10 z\" stroke=\"none\"/></marker>"
         "<marker id=\"mermaid-link-arrow-end\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"5\" markerHeight=\"5\" orient=\"auto\"><path class=\"wardley-link-arrow\" d=\"M 0 0 L 10 5 L 0 10 z\" stroke=\"none\"/></marker>"
         "<marker id=\"mermaid-link-arrow-start\" viewBox=\"0 0 10 10\" refX=\"1\" refY=\"5\" markerWidth=\"5\" markerHeight=\"5\" orient=\"auto\"><path class=\"wardley-link-arrow\" d=\"M 10 0 L 0 5 L 10 10 z\" stroke=\"none\"/></marker></defs>");
-#undef PX
-#undef PY
     BBox vb = {0, 0, W_, H};
     AUTO_BUF Buf css = {};
     buf_lit(&css, "#mermaid{font-family:" MMD_FONT_FAMILY ";}");

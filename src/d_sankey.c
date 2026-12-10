@@ -10,6 +10,7 @@
 #include "dcfg.h"
 #include "diagrams.h"
 #include "text.h"
+#include "sort.h"
 
 typedef struct SNode { Str name, val; double in, out, v, x, y, h; uint32_t col, dep, hgt; bool r; } SNode;
 typedef struct SLink { uint32_t s, t; double v, y0, y1; } SLink;
@@ -18,7 +19,6 @@ constexpr char CSS[] =
     "#mermaid .sl{fill:none;stroke-opacity:.5;}#mermaid .sn{stroke:none;}#mermaid .st{font-size:14px;fill:#333;}";
 constexpr char PAL[][8] = {"#4e79a7", "#f28e2c", "#e15759", "#76b7b2", "#59a14f", "#edc949",
                                   "#af7aa1", "#ff9da7", "#9c755f", "#bab0ab"};
-
 /* name and value: starting at x0 right of the node, else ending at x1 */
 static void label(Buf b[static 1], const SNode q[static 1], double x0, double x1, double y) {
     if (q->r) dg_text_open(b, x0, y, "start", "st");
@@ -66,6 +66,8 @@ DIAG_FN(sankey_render) {
     if (!dg_next_line(&it, &line, &lo)) return diag_fail(err_off, msg, off, "empty sankey");
     VEC(SNode) nv = {};
     VEC(SLink) lv = {};
+    VEC(Str) nk = {}; /* node names, the StrIdx key array (mirrors nv) */
+    StrIdx nix = {};
     bool oom = false;
     while (dg_next_line(&it, &line, &lo)) {
         Str s = line, f[3];
@@ -79,9 +81,13 @@ DIAG_FN(sankey_render) {
         if (!f[0].n || !f[1].n) return diag_fail(err_off, msg, lo, "empty node name");
         uint32_t id[2];
         for (int k = 0; k < 2; k++) {
-            size_t j = 0;
-            while (j < nv.n && !str_eq(nv.v[j].name, f[k])) j++;
-            if (j == nv.n && !VEC_PUSH(a, &nv, ((SNode){.name = f[k]}))) return MMD_ERR_NOMEM;
+            int32_t j = stridx_find(&nix, nk.v, f[k]);
+            if (j < 0) {
+                if (!VEC_PUSH(a, &nv, ((SNode){.name = f[k]})) || !VEC_PUSH(a, &nk, f[k]) ||
+                    !stridx_add(a, &nix, nk.v, nk.n - 1))
+                    return MMD_ERR_NOMEM;
+                j = (int32_t)nk.n - 1;
+            }
             id[k] = (uint32_t)j;
         }
         if (id[0] == id[1]) return diag_fail(err_off, msg, lo, "sankey links cannot be self-loops");
@@ -266,22 +272,37 @@ DIAG_FN(sankey_render) {
         lx0[i] = N[i].r ? N[i].x + NW + 6 : N[i].x - 6 - w;
         lx1[i] = lx0[i] + w, ly[i] = N[i].y + N[i].h / 2, lbo[i] = (uint32_t)i;
     }
-    for (size_t i = 1; i < nn; i++) {
-        uint32_t t = lbo[i];
-        size_t j = i;
-        while (j && ly[lbo[j - 1]] > ly[t]) lbo[j] = lbo[j - 1], j--;
-        lbo[j] = t;
+    {
+        KeyIdx *rec = ANEW(a, KeyIdx, nn ? nn : 1);
+        if (!rec) return MMD_ERR_NOMEM;
+        for (size_t i = 0; i < nn; i++) rec[i] = (KeyIdx){ly[i], (uint32_t)i};
+        if (!sort_stable(rec, nn, sizeof *rec, key_idx_cmp)) return MMD_ERR_NOMEM;
+        for (size_t i = 0; i < nn; i++) lbo[i] = rec[i].idx;
     }
+    /* suffix minima of ly in lbo order: a scan stops at q once every later label is at
+     * least LH below ly[u] (later ly is frozen during the scan, and ly[u]'s own moves
+     * never enter a suffix starting past p, so only v is re-indexed after a push) */
+    double *smin = ANEW(a, double, nn + 1);
+    if (!smin) return MMD_ERR_NOMEM;
     for (int it = 0; it < 8; it++) {
+        smin[nn] = INFINITY;
+        for (size_t i = nn; i-- > 0;) smin[i] = fmin(ly[lbo[i]], smin[i + 1]);
         bool moved = false;
         for (size_t p = 0; p < nn; p++)
             for (size_t q = p + 1; q < nn; q++) {
                 uint32_t u = lbo[p], v = lbo[q];
+                if (smin[q] - ly[u] >= LH) break; /* exact stop, see smin above */
                 if (lx1[u] <= lx0[v] || lx1[v] <= lx0[u]) continue;
                 double d = ly[v] - ly[u];
                 if (fabs(d) >= LH) continue;
                 double push = (LH - fabs(d)) / 2 + 0.01;
                 if (d >= 0) ly[u] -= push, ly[v] += push; else ly[u] += push, ly[v] -= push;
+                smin[q] = fmin(ly[v], smin[q + 1]);
+                for (size_t t = q; t > p + 1; t--) {
+                    double ns = fmin(ly[lbo[t - 1]], smin[t]);
+                    if (ns == smin[t - 1]) break;
+                    smin[t - 1] = ns;
+                }
                 moved = true;
             }
         if (!moved) break;
