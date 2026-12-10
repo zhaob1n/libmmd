@@ -10,12 +10,13 @@
 #include "dcfg.h"
 #include "diagrams.h"
 #include "text.h"
+#include "sort.h"
 #include "d3fmt.h"
 
 typedef struct TNode {
     Str label, cls;
     double v, x, y, w, h;
-    uint32_t parent, first, next, depth, sec;
+    uint32_t parent, first, last, next, depth;
 } TNode;
 typedef struct TCls { Str name, fill, stroke, color; } TCls;
 
@@ -62,23 +63,19 @@ static void squarify(TNode *V, size_t n, const uint32_t ch[static n], double val
         value -= sum, i0 = i1;
     }
 }
-static int by_val_desc(const uint32_t a[static 1], const uint32_t b[static 1], const TNode *V) {
-    double x = V[*a].v, y = V[*b].v;
-    return (x < y) - (x > y);
-}
-static void sort_kids(TNode *V, uint32_t p, uint32_t *tmp) { /* hierarchy.sort: stable, value descending */
+static bool sort_kids(Arena a[static 1], TNode *V, uint32_t p) { /* hierarchy.sort: stable, value descending */
     size_t k = 0;
-    for (uint32_t c = V[p].first; c != UINT32_MAX; c = V[c].next) tmp[k++] = c;
-    for (size_t i = 1; i < k; i++) {
-        uint32_t t = tmp[i];
-        size_t j = i;
-        while (j && by_val_desc(&tmp[j - 1], &t, V) > 0) tmp[j] = tmp[j - 1], j--;
-        tmp[j] = t;
-    }
-    if (!k) return;
-    V[p].first = tmp[0];
-    for (size_t i = 0; i + 1 < k; i++) V[tmp[i]].next = tmp[i + 1];
-    V[tmp[k - 1]].next = UINT32_MAX;
+    for (uint32_t c = V[p].first; c != UINT32_MAX; c = V[c].next) k++;
+    if (k < 2) return true;
+    KeyIdx *rec = ANEW(a, KeyIdx, k);
+    if (!rec) return false;
+    size_t i = 0;
+    for (uint32_t c = V[p].first; c != UINT32_MAX; c = V[c].next) rec[i++] = (KeyIdx){-V[c].v, c};
+    if (!sort_stable(rec, k, sizeof *rec, key_idx_cmp)) return false;
+    V[p].first = rec[0].idx;
+    for (i = 0; i + 1 < k; i++) V[rec[i].idx].next = rec[i + 1].idx;
+    V[rec[k - 1].idx].next = UINT32_MAX;
+    return true;
 }
 constexpr double HDR = 25;  /* SECTION_HEADER_HEIGHT */
 constexpr double SPAD = 10; /* SECTION_INNER_PADDING */
@@ -101,11 +98,26 @@ static void position(TNode *V, uint32_t *tmp, uint32_t id, double p, double inne
 }
 
 
-static size_t ord_idx(Str *dom, size_t n[static 1], Str name, bool root) {
-    for (size_t i = 0; i < *n; i++) if (dom[i].p ? (!root && str_eq(dom[i], name)) : root) return i;
-    dom[*n] = root ? (Str){} : name;
-    if (!root && !name.p) dom[*n] = (Str){.p = "", .n = 0};
-    return (*n)++;
+/* d3 ordinal domain with a StrIdx; root is the {} sentinel at 0 and is always installed first
+ * (the BFS pass queries it before anything else), an empty non-root name keys as "" */
+static bool ord_idx(Arena a[static 1], Str *dom, StrIdx ix[static 1], size_t n[static 1], Str name, bool root,
+                    size_t out[static 1]) {
+    if (root) {
+        if (!*n) {
+            dom[0] = (Str){};
+            if (!stridx_add(a, ix, dom, 0)) return false;
+            *n = 1;
+        }
+        *out = 0;
+        return true;
+    }
+    Str key = name.p ? name : (Str){.p = "", .n = 0};
+    int32_t r = stridx_find(ix, dom, key);
+    if (r >= 0) { *out = (size_t)r; return true; }
+    dom[*n] = key;
+    if (!stridx_add(a, ix, dom, *n)) return false;
+    *out = (*n)++;
+    return true;
 }
 static const TCls *find_cls(size_t n, const TCls *c, Str name) {
     if (!name.n) return nullptr;
@@ -165,12 +177,11 @@ DIAG_FN(treemap_render) {
     VEC(uint32_t) ind = {};
     VEC(TCls) cls = {};
     /* virtual root holds all top-level nodes */
-    if (!VEC_PUSH(a, &v, ((TNode){.parent = UINT32_MAX, .first = UINT32_MAX, .next = UINT32_MAX})) || !VEC_PUSH(a, &ind, 0))
+    if (!VEC_PUSH(a, &v, ((TNode){.parent = UINT32_MAX, .first = UINT32_MAX, .last = UINT32_MAX, .next = UINT32_MAX})) || !VEC_PUSH(a, &ind, 0))
         return MMD_ERR_NOMEM;
     while (dg_next_line(&it, &line, &lo)) {
         Str rest = line, w = dg_word(&rest);
         if (str_eq(w, S("title"))) { title = str_trim(rest); continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("classDef"))) {
             TCls c = {.name = dg_word(&rest)};
             for (Str r = str_trim(rest); r.n;) {
@@ -190,9 +201,11 @@ DIAG_FN(treemap_render) {
             continue;
         }
         unsigned in = dg_indent(&it, lo) + 1;
-        TNode t = {.first = UINT32_MAX, .next = UINT32_MAX, .v = NAN};
+        TNode t = {.first = UINT32_MAX, .last = UINT32_MAX, .next = UINT32_MAX, .v = NAN};
         Str s = line;
-        for (size_t i = 0; i + 3 <= s.n; i++)
+        size_t c0 = 0; /* a quoted name may itself contain ::: : only look past its closing quote */
+        if (s.n && (s.p[0] == '"' || s.p[0] == '\'')) { const char *q = memchr(s.p + 1, s.p[0], s.n - 1); c0 = q ? (size_t)(q - s.p) + 1 : s.n; }
+        for (size_t i = c0; i + 3 <= s.n; i++)
             if (!memcmp(s.p + i, ":::", 3)) { t.cls = str_trim((Str){.p = s.p + i + 3, .n = s.n - i - 3}); s = str_trim((Str){.p = s.p, .n = i}); break; }
         /* label: quoted string, or up to the last ':' */
         size_t ce = SIZE_MAX;
@@ -209,33 +222,45 @@ DIAG_FN(treemap_render) {
         }
         if (ce != SIZE_MAX) {
             Str vs = str_trim((Str){.p = s.p + ce + 1, .n = s.n - ce - 1});
-            if (!dg_parse_num(vs, &t.v) || !(t.v >= 0)) return diag_fail(err_off, msg, (size_t)(vs.p - src), "expected a non-negative value");
+            if (!dg_parse_num(vs, &t.v) || !(t.v >= 0) || !isfinite(t.v)) return diag_fail(err_off, msg, (size_t)(vs.p - src), "expected a non-negative value");
         }
         if (!t.label.n) return diag_fail(err_off, msg, lo, "empty treemap label");
         uint32_t p = (uint32_t)v.n - 1;
         while (p && ind.v[p] >= in) p = v.v[p].parent;
         t.parent = p, t.depth = v.v[p].depth + 1;
+        if (t.depth > 256) return diag_fail(err_off, msg, lo, "treemap nested too deeply"); /* position() recurses per level */
         if (!VEC_PUSH(a, &v, t) || !VEC_PUSH(a, &ind, in)) return MMD_ERR_NOMEM;
-        uint32_t me = (uint32_t)v.n - 1, *pp = &v.v[p].first;
-        while (*pp != UINT32_MAX) pp = &v.v[*pp].next;
-        *pp = me;
+        uint32_t me = (uint32_t)v.n - 1;
+        if (v.v[p].first == UINT32_MAX) v.v[p].first = me;
+        else v.v[v.v[p].last].next = me;
+        v.v[p].last = me;
     }
     if (v.n < 2) return diag_fail(err_off, msg, off, "treemap has no nodes");
     TNode *V = v.v;
+    /* Layout normally works on the values as written. Huge ones break it twice over: parent
+     * sums overflow (two 1e308 leaves sum to inf) and squarify squares its sums, collapsing
+     * rects to 0x0. Past 1e100 scale by the max leaf; orig[] keeps the written sums for labels. */
+    double mx = 0;
+    for (size_t i = 0; i < v.n; i++) if (isfinite(V[i].v)) mx = fmax(mx, V[i].v);
+    double sc = mx > 1e100 ? mx : 1;
+    double *orig = ANEW(a, double, v.n);
+    if (!orig) return MMD_ERR_NOMEM;
+    for (size_t i = 0; i < v.n; i++) orig[i] = V[i].v;
     for (size_t i = v.n; i-- > 0;) { /* sums bottom-up (children follow parents) */
         if (V[i].first != UINT32_MAX) {
-            double s = 0;
-            for (uint32_t c = V[i].first; c != UINT32_MAX; c = V[c].next) s += V[c].v;
-            V[i].v = s;
-        } else if (isnan(V[i].v)) V[i].v = 0;
+            double s = 0, os = 0;
+            for (uint32_t c = V[i].first; c != UINT32_MAX; c = V[c].next) s += V[c].v, os += orig[c];
+            V[i].v = s, orig[i] = os;
+        } else if (isnan(V[i].v)) V[i].v = 0, orig[i] = 0;
+        else V[i].v /= sc;
     }
     /* mermaid 11.17 treemap renderer: size nodeWidth*10 x nodeHeight*10, title band 30 */
-    double inner = dcfg_num("treemap.padding", 10);
-    double W = dcfg_num("treemap.nodeWidth", 100) * SPAD, H = dcfg_num("treemap.nodeHeight", 40) * SPAD;
+    double inner = fmin(fmax(dcfg_num("treemap.padding", 10), 0), 100);
+    double W = fmin(fmax(dcfg_num("treemap.nodeWidth", 100), 10), 400) * SPAD, H = fmin(fmax(dcfg_num("treemap.nodeHeight", 40), 10), 400) * SPAD;
     double top = title.n ? 30 : 0;
     uint32_t *scratch = ANEW(a, uint32_t, v.n + 1), *bfs = ANEW(a, uint32_t, v.n), *leaves = ANEW(a, uint32_t, v.n);
     if (!scratch || !bfs || !leaves) return MMD_ERR_NOMEM;
-    for (size_t i = 0; i < v.n; i++) sort_kids(V, (uint32_t)i, scratch);
+    for (size_t i = 0; i < v.n; i++) if (!sort_kids(a, V, (uint32_t)i)) return MMD_ERR_NOMEM;
     V[0].x = 0, V[0].y = 0, V[0].w = W, V[0].h = H;
     position(V, scratch, 0, 0, inner);
     for (size_t i = 0; i < v.n; i++) { /* .round(true); then x,y,w,h back to origin + size, title offset */
@@ -261,18 +286,19 @@ DIAG_FN(treemap_render) {
     /* d3 scaleOrdinal: domain grows in first-use order; fill/peer see the root ("") first, labels do not */
     Str *dom_f = ANEW(a, Str, v.n + 1), *dom_l = ANEW(a, Str, v.n + 1);
     if (!dom_f || !dom_l) return MMD_ERR_NOMEM;
-    size_t nf = 0, nlab = 0;
+    StrIdx fix = {}, lix = {};
+    size_t nf = 0, nlab = 0, oi;
     BBox bb = {INFINITY, INFINITY, -INFINITY, -INFINITY};
     if (title.n) bb_add(&bb, W / 2 - text_width(title, 16) / 2, 15 - 8, W / 2 + text_width(title, 16) / 2, 15 + 8);
     for (size_t k = 0; k < nb; k++) if (V[bfs[k]].first != UINT32_MAX) {
-        ord_idx(dom_f, &nf, V[bfs[k]].label, bfs[k] == 0);
+        if (!ord_idx(a, dom_f, &fix, &nf, V[bfs[k]].label, bfs[k] == 0, &oi)) return MMD_ERR_NOMEM;
         const TNode *t = &V[bfs[k]];
         if (bfs[k]) bb_add(&bb, t->x, t->y, t->x + t->w, t->y + t->h);
     }
     for (size_t k = 0; k < nlv; k++) { const TNode *t = &V[leaves[k]]; bb_add(&bb, t->x, t->y, t->x + t->w, t->y + t->h); }
     if (!(bb.x1 > bb.x0)) bb = (BBox){0, 0, W, H + top};
     if (!buf_reserve(out, 2048 + v.n * 600)) return MMD_ERR_NOMEM;
-    DG_HEAD(out, bb, dcfg_num("treemap.diagramPadding", 8), "treemap", CSS);
+    DG_HEAD(out, bb, fmin(fmax(dcfg_num("treemap.diagramPadding", 8), 0), 1000), "treemap", CSS);
     bool showv = !str_eq(dcfg_get_str(S("treemap.showValues")), S("false"));
     const VFmt vf = value_format(dcfg_get_str(S("treemap.valueFormat")));
     AUTO_BUF Buf vb = {};
@@ -281,7 +307,9 @@ DIAG_FN(treemap_render) {
         const TNode *t = &V[bfs[k]];
         if (t->first == UINT32_MAX) continue;
         const TCls *uc = find_cls(cls.n, cls.v, t->cls);
-        size_t fi = ord_idx(dom_f, &nf, t->label, false), li = ord_idx(dom_l, &nlab, t->label, false);
+        size_t fi, li;
+        if (!ord_idx(a, dom_f, &fix, &nf, t->label, false, &fi) || !ord_idx(a, dom_l, &lix, &nlab, t->label, false, &li))
+            return MMD_ERR_NOMEM;
         buf_lit(out, "<rect class=\"sec");
         if (t->cls.n) { buf_ch(out, ' '); buf_xml(out, t->cls); }
         buf_lit(out, "\" x=\""); buf_num(out, t->x); buf_lit(out, "\" y=\""); buf_num(out, t->y);
@@ -292,10 +320,10 @@ DIAG_FN(treemap_render) {
         if (uc && uc->stroke.n) buf_xml(out, uc->stroke); else put_c(out, "cScalePeer", fi);
         buf_lit(out, "\"/>");
         /* header label: x+6, clipped/ellipsised to the space left of the value */
-        double room = fmax(15, showv && t->v != 0 ? t->w - 10 - 30 - 10 - 6 : t->w - 12);
-        bool sv = showv && t->v != 0; /* narrow header: the value keeps what's left after real room for the label */
+        double room = fmax(15, showv && orig[bfs[k]] != 0 ? t->w - 10 - 30 - 10 - 6 : t->w - 12);
+        bool sv = showv && orig[bfs[k]] != 0; /* narrow header: the value keeps what's left after real room for the label */
         if (sv) {
-            vs = value_text(&vb, &vf, t->v);
+            vs = value_text(&vb, &vf, orig[bfs[k]]);
             double vw = text_width(vs, 10);
             if (vw + 16 > t->w) sv = false;
             else room = fmin(room, t->w - 6 - 10 - vw - 6);
@@ -325,7 +353,8 @@ DIAG_FN(treemap_render) {
     for (size_t k = 0; k < nlv; k++) {
         const TNode *t = &V[leaves[k]];
         const TCls *uc = find_cls(cls.n, cls.v, t->cls);
-        size_t fi = ord_idx(dom_f, &nf, V[t->parent].label, t->parent == 0);
+        size_t fi;
+        if (!ord_idx(a, dom_f, &fix, &nf, V[t->parent].label, t->parent == 0, &fi)) return MMD_ERR_NOMEM;
         buf_lit(out, "<rect class=\"lf");
         if (t->cls.n) { buf_ch(out, ' '); buf_xml(out, t->cls); }
         buf_lit(out, "\" x=\""); buf_num(out, t->x); buf_lit(out, "\" y=\""); buf_num(out, t->y);
@@ -335,7 +364,8 @@ DIAG_FN(treemap_render) {
         buf_lit(out, "\" stroke=\"");
         if (uc && uc->stroke.n) buf_xml(out, uc->stroke); else put_c(out, "cScale", fi);
         buf_lit(out, "\"/>");
-        size_t li = ord_idx(dom_l, &nlab, t->label, false);
+        size_t li;
+        if (!ord_idx(a, dom_l, &lix, &nlab, t->label, false, &li)) return MMD_ERR_NOMEM;
         double aw = t->w - 2 * lp, ah = t->h - 2 * lp;
         if (aw < thr || ah < thr) continue;
         double f = bl;
@@ -352,8 +382,8 @@ DIAG_FN(treemap_render) {
         char cl[64];
         snprintf(cl, sizeof cl, "ln\" font-size=\"%.0f", f);
         dg_text(out, t->label, f, t->x + t->w / 2, t->y + t->h / 2, "middle", cl);
-        if (showv && t->v != 0) {
-            vs = value_text(&vb, &vf, t->v);
+        if (showv && orig[leaves[k]] != 0) {
+            vs = value_text(&vb, &vf, orig[leaves[k]]);
             double vt = t->h / 2 + f / 2 + sp; /* dominant-baseline: hanging */
             if (!(text_width(vs, pv) > aw || vt + pv > t->h - 4)) {
                 snprintf(cl, sizeof cl, "lv\" font-size=\"%.0f", pv);
