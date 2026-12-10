@@ -1990,6 +1990,7 @@ static mmd_status layout_rec(Graph g[static 1], unsigned depth) {
         d->sstyle[i] = g->sstyle[s]; d->sdir[i] = g->sdir[s]; d->sflags[i] = g->sflags[s];
         d->sparent[i] = p == NONE || cand[p] == p ? NONE : smap[p];
     }
+    for (size_t k = 0; k <= K; k++) if (!graph_sg_reindex(&G[k])) return MMD_ERR_NOMEM; /* sid[] filled above without indexing */
     for (size_t e = 0; e < E; e++) {
         if (eown[e] == NONE) continue;
         Graph *d = &G[eown[e]];

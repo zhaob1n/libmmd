@@ -468,6 +468,7 @@ static mmd_status parse_subgraph(P p[static 1]) {
     g->sparent[s] = p->sgd && p->sg[p->sgd - 1] >= 0 ? p->sg[p->sgd - 1] : NONE;
     g->sdir[s] = g->dir;
     g->sflags[s] = 0;
+    if (!graph_sg_add(g, s)) return MMD_ERR_NOMEM;
     p->sgm[p->sgd] = p->ments.n;
     p->sg[p->sgd++] = (int32_t)s;
     return MMD_OK;

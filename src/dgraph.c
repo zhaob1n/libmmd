@@ -41,6 +41,7 @@ int32_t dg_cluster(Graph g[static 1], Str id, Str title, int32_t parent) {
     g->sparent[s] = parent;
     g->sdir[s] = g->dir;
     g->sflags[s] = 0;
+    if (!graph_sg_add(g, s)) return NONE;
     return (int32_t)s;
 }
 

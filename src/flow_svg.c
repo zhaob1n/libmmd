@@ -298,8 +298,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
             bb_add(&bb, g->elx[e] - g->elw[e] / 2, g->ely[e] - g->elh[e] / 2, g->elx[e] + g->elw[e] / 2, g->ely[e] + g->elh[e] / 2);
         if (synth_self_loop(g, e)) {
             int32_t v = g->efrom[e];
-            unsigned k = 0; /* same nesting index as the drawn loop; include its control polygon */
-            for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
+            unsigned k = selfloop_index(g, e); /* same nesting index as the drawn loop */
             double x = g->nx[v] + g->nw[v] / 2, q = g->nh[v] / 4 + selfloop_u(k);
             bb_add(&bb, x, g->ny[v] - q, x + selfloop_r(k), g->ny[v] + q);
         }
@@ -363,8 +362,7 @@ mmd_status flow_svg(const Graph g[restrict static 1], Buf b[restrict static 1]) 
         buf_lit(b, "\" d=\"");
         if (self) {
             int32_t v = g->efrom[e];
-            unsigned k = 0; /* nest repeated self-loops so they stay distinct */
-            for (size_t f = 0; f < e; f++) k += g->efrom[f] == v && g->eto[f] == v;
+            unsigned k = selfloop_index(g, e); /* nest repeated self-loops so they stay distinct */
             double x = g->nx[v] + g->nw[v] / 2, y = g->ny[v], q = g->nh[v] / 4, r = selfloop_r(k), u = selfloop_u(k);
             buf_ch(b, 'M'); pt(b, x, y - q);
             buf_ch(b, 'C'); pt(b, x + r, y - q - u); buf_ch(b, ' '); pt(b, x + r, y + q + u);

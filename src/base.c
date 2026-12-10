@@ -130,6 +130,34 @@ Str str_cat(Arena a[static 1], size_t n, const Str parts[static n]) {
     return (Str){.p = p, .n = k};
 }
 
+/* insert keys[idx] into t[0..cap), unless an equal key is already there (first wins) */
+static void stridx_put(uint32_t *t, size_t cap, const Str *keys, size_t idx) {
+    size_t h = hash_str(keys[idx]) & (cap - 1);
+    for (;; h = (h + 1) & (cap - 1)) {
+        uint32_t e = t[h];
+        if (!e) { t[h] = (uint32_t)idx + 1; return; }
+        if (str_eq(keys[e - 1], keys[idx])) return;
+    }
+}
+
+bool stridx_rebuild(Arena a[static 1], StrIdx ix[static 1], size_t n, const Str *keys) {
+    size_t cap = 16;
+    while (cap < 2 * n) cap *= 2;
+    uint32_t *t = ANEW(a, uint32_t, cap);
+    if (!t) return false;
+    memset(t, 0, cap * sizeof *t);
+    for (size_t v = 0; v < n; v++) stridx_put(t, cap, keys, v);
+    *ix = (StrIdx){.t = t, .cap = cap, .n = n};
+    return true;
+}
+
+bool stridx_add(Arena a[static 1], StrIdx ix[static 1], const Str *keys, size_t idx) {
+    if ((idx + 1) * 2 > ix->cap) return stridx_rebuild(a, ix, idx + 1, keys);
+    stridx_put(ix->t, ix->cap, keys, idx);
+    ix->n = idx + 1;
+    return true;
+}
+
 bool buf_reserve_slow(Buf b[static 1], size_t extra) {
     if (b->oom) return false;
     size_t need = 0, plus1 = 0;

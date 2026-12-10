@@ -103,6 +103,7 @@ static mmd_status collapse(Graph g[static 1], AfInfo inf[static 1]) {
     g->ns = k;
     for (size_t s = 0; s < k; s++) if (g->sparent[s] != NONE) g->sparent[s] = map[g->sparent[s]];
     for (size_t v = 0; v < g->nn; v++) if (g->nparent[v] != NONE) g->nparent[v] = map[g->nparent[v]];
+    if (!graph_sg_reindex(g)) return MMD_ERR_NOMEM;
     return MMD_OK;
 }
 

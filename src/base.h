@@ -170,6 +170,43 @@ void arena_reset(Arena a[static 1]);
 
 #define ANEW(a, T, n) arena_alloc_array((a), (n), sizeof(T), alignof(T))
 
+/* ---- Str index: Str keys (in a caller-owned array) -> position, by open addressing ----
+ * Slots hold position+1 (0 = empty); cap is a power of two, load <= 1/2. The first of any
+ * duplicate keys wins, matching a linear scan. ix->n counts the keys indexed so far: keys are
+ * appended to the caller's array first, then stridx_add() indexes keys[ix->n]. */
+typedef struct StrIdx {
+    uint32_t *t;
+    size_t cap, n;
+} StrIdx;
+/* 8 bytes a step; as well spread as FNV-1a and faster on ids longer than a few bytes */
+[[nodiscard]] static inline uint64_t hash_str(Str s) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ s.n;
+    size_t i = 0;
+    for (; i + 8 <= s.n; i += 8) {
+        uint64_t w;
+        memcpy(&w, s.p + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    uint64_t t = 0;
+    for (size_t k = 0; i < s.n; i++, k++) t |= (uint64_t)(unsigned char)s.p[i] << (k * 8);
+    h = (h ^ t) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 29);
+}
+/* position of id among keys[0..ix->n), or -1; inline: it is the parsers' per-reference lookup */
+static inline int32_t stridx_find(const StrIdx ix[static 1], const Str *keys, Str id) {
+    if (!ix->cap) return -1;
+    for (size_t h = hash_str(id) & (ix->cap - 1);; h = (h + 1) & (ix->cap - 1)) {
+        uint32_t e = ix->t[h];
+        if (!e) return -1;
+        if (str_eq(keys[e - 1], id)) return (int32_t)e - 1;
+    }
+}
+/* index keys[idx] (idx == ix->n, already stored in the caller's array); false on OOM */
+[[nodiscard]] bool stridx_add(Arena a[static 1], StrIdx ix[static 1], const Str *keys, size_t idx);
+/* rebuild from keys[0..n); false (old table kept) on OOM */
+[[nodiscard]] bool stridx_rebuild(Arena a[static 1], StrIdx ix[static 1], size_t n, const Str *keys);
+
 /* typed growable vector living in an arena */
 #define VEC(T) struct { T *v; size_t n, cap; }
 #define VEC_PUSH(A, V, ...)                                                                       \
