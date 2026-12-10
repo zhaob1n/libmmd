@@ -53,7 +53,6 @@ DIAG_FN(journey_render) {
         Str rest = line, w = dg_word(&rest);
         rest = str_trim(rest);
         if (str_eq(w, S("title"))) { title = rest; continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("section"))) { if (!VEC_PUSH(a, &secs, rest)) return MMD_ERR_NOMEM; continue; }
         const char *c1 = memchr(line.p, ':', line.n);
         if (!c1) return diag_fail(err_off, msg, lo, "expected 'task : score : actors'");
@@ -64,12 +63,8 @@ DIAG_FN(journey_render) {
                    .a0 = (uint32_t)refs.n};
         if (!dg_parse_num(sc, &t.score)) return diag_fail(err_off, msg, (size_t)(sc.p - src), "expected a numeric score");
         if (c2) {
-            Str al = {.p = c2 + 1, .n = tail.n - (size_t)(c2 + 1 - tail.p)};
-            while (al.n) {
-                const char *cm = memchr(al.p, ',', al.n);
-                size_t k = cm ? (size_t)(cm - al.p) : al.n;
-                Str nm = str_trim((Str){.p = al.p, .n = k});
-                al = cm ? (Str){.p = cm + 1, .n = al.n - k - 1} : (Str){};
+            Str al = {.p = c2 + 1, .n = tail.n - (size_t)(c2 + 1 - tail.p)}, nm;
+            while (str_next_item(&al, ',', &nm)) {
                 if (!nm.n) continue;
                 size_t ai = 0;
                 while (ai < actors.n && !str_eq(actors.v[ai], nm)) ai++;
@@ -111,7 +106,8 @@ DIAG_FN(journey_render) {
     double left = 150 + (lw > 75 ? lw : 0);
     double stopx = tk.n ? left + (double)(tk.n - 1) * (TW + TM) + 100 : left;
     double W = left + stopx + 100, H = fmax(LINE_END, (double)actors.n * 50) + 20 + (title.n ? 70 : 0);
-    BBox bb = {0, -25, W, H - 25};
+    BBox bb = {0, -25, W, fmax(H - 25, LINE_END + 15)}; /* lowest drawn: score-0 faces and the task lines */
+    if (title.n) { BBox tb = dg_tbox(title, 20, 30, left, 25, true, "start", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
     if (!buf_reserve(out, 4096 + tk.n * 1500)) return MMD_ERR_NOMEM;
     DG_HEAD(out, bb, 0, "journey", CSS);
     if (title.n) dg_text(out, title, 20, left, 25, "start", "ttl");

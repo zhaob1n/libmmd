@@ -143,7 +143,7 @@ static double fit_inside(bool horiz, double bw, double bh, Str lab) {
     }
     return 0;
 }
-typedef struct DLab { double x, y, fs; const char *anchor; TBase tb; size_t n; char t[32]; } DLab;
+typedef struct DLab { double x, y, fs; const char *anchor; TBase tb; size_t n; bool base0; char t[32]; } DLab;
 static Str dl_str(const DLab d[static 1]) { return (Str){.p = d->t, .n = d->n}; }
 static BBox dl_box(const DLab d[static 1]) { return dg_tbox(dl_str(d), d->fs, d->fs, d->x, d->y, false, d->anchor, d->tb); }
 static void data_label(Buf out[static 1], const DLab d[static 1], const char fill[static 1]) {
@@ -181,7 +181,6 @@ DIAG_FN(xychart_render) {
     while (dg_next_line(&it, &line, &lo)) {
         Str rest = line, w = dg_word(&rest);
         if (str_eq(w, S("title"))) { title = dg_unquote(rest, false); continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("x-axis")) || str_eq(w, S("y-axis"))) {
             bool isx = w.p[0] == 'x';
             Str t = take_title(&rest);
@@ -354,9 +353,17 @@ DIAG_FN(xychart_render) {
                 double v = vals.v[ser.v[s].v0 + k], p = VPOS(v);
                 if (overlap && v == 0) continue;
                 R2 r = bar_geom(horiz, overlap, nbar, bi, band, base, p, CPOS(k));
-                if (!(r.w > 0) || !(r.h > 0)) continue;
+                if (!(r.w > 0) || !(r.h > 0)) { /* a bar with no extent (a 0 value): label it on the baseline, past it toward + */
+                    DLab *d = &dl[ndl++];
+                    *d = (DLab){.fs = DL_FS, .base0 = true};
+                    d->n = fmt_js(v, d->t);
+                    if (horiz) d->x = r.x + r.w + 10, d->y = r.y + r.h / 2, d->anchor = "start", d->tb = TB_MIDDLE;
+                    else d->x = r.x + r.w / 2, d->y = r.y - 10, d->anchor = "middle", d->tb = TB_ALPHA;
+                    continue;
+                }
                 DLab *d = &dl[ndl++];
                 d->n = fmt_js(v, d->t);
+                d->base0 = false;
                 if (!dl_out) fs = fmin(fs, fit_inside(horiz, r.w, r.h, dl_str(d)));
                 /* the label sits at the bar's far end, which is left of / below the baseline for a
                  * negative value: past it outside, short of it inside */
@@ -377,9 +384,13 @@ DIAG_FN(xychart_render) {
                     d->anchor = "middle", d->tb = fwd ? TB_ALPHA : TB_HANG;
                 }
             }
-            if (fs >= 1 && isfinite(fs))
-                for (size_t i = s0; i < ndl; i++) dl[i].fs = fs;
-            else ndl = s0;
+            if (fs >= 1 && isfinite(fs)) {
+                for (size_t i = s0; i < ndl; i++) if (!dl[i].base0) dl[i].fs = fs;
+            } else {
+                size_t w = s0;
+                for (size_t i = s0; i < ndl; i++) if (dl[i].base0) dl[w++] = dl[i];
+                ndl = w;
+            }
             bi++;
         }
     }
@@ -416,8 +427,11 @@ DIAG_FN(xychart_render) {
     if (dlc.n && dlc.n < sizeof dlfill) memcpy(dlfill, dlc.p, dlc.n), dlfill[dlc.n] = 0;
     /* legend for named series, right of the plot */
     double legw = 0;
-    for (size_t s = 0; s < ser.n; s++) if (ser.v[s].name.n) legw = fmax(legw, text_width(ser.v[s].name, 14) + 40);
+    size_t nleg = 0;
+    for (size_t s = 0; s < ser.n; s++) if (ser.v[s].name.n) legw = fmax(legw, text_width(ser.v[s].name, 14) + 40), nleg++;
     BBox bb = {0, 0, ox + pw + 20 + gutter + legw, oy + ph + 60 + cat_extra};
+    if (nleg) bb.y1 = fmax(bb.y1, oy + 10 + 22 * (double)(nleg - 1) + 12); /* past ~20 named series the legend row is the lowest element */
+    if (title.n) { BBox tb = dg_tbox(title, 20, 30, ox + pw / 2, 25, true, "middle", TB_MIDDLE); bb_add(&bb, tb.x0, tb.y0, tb.x1, tb.y1); }
     for (size_t i = 0; i < ndl; i++) {
         BBox t = dl_box(&dl[i]);
         bb_add(&bb, t.x0, t.y0, t.x1, t.y1);

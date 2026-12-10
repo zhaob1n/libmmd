@@ -30,8 +30,6 @@ static void push_events(Arena a[static 1], Str s, StrVec ev[static 1], bool oom[
     }
 }
 
-/* mermaid timeline wrap(): words joined until the line exceeds `width` at 16px; <br> forces a break */
-static Str tl_wrap(Arena a[static 1], Str s, double width) { return dg_wrap(a, s, 16, width); }
 /* getVirtualNodeHeight: bbox.height + 16*1.1*0.5 + padding(20); a 16px line box is 17px, extra lines 1.1em */
 static double tl_vh(Str w, double pad) {
     double tw;
@@ -79,11 +77,9 @@ DIAG_FN(timeline_render) {
         Str rest = line, w = dg_word(&rest);
         rest = str_trim(rest);
         if (str_eq(w, S("title"))) { title = rest; continue; }
-        if (str_starts(w, S("acc"))) continue;
         if (str_eq(w, S("section"))) { if (!VEC_PUSH(a, &secs, rest)) return MMD_ERR_NOMEM; continue; }
         if (line.p[0] == ':') {
             if (!per.n) return diag_fail(err_off, msg, lo, "event without a period");
-            if (per.v[per.n - 1].e0 + per.v[per.n - 1].ne != ev.n) return diag_fail(err_off, msg, lo, "misplaced event");
             push_events(a, (Str){.p = line.p + 1, .n = line.n - 1}, &ev, &oom);
             if (oom) return MMD_ERR_NOMEM;
             per.v[per.n - 1].ne = (uint32_t)ev.n - per.v[per.n - 1].e0;
@@ -112,15 +108,15 @@ DIAG_FN(timeline_render) {
         double *hp = ANEW(a, double, per.n + 1);
         if (!ws || !wp || !hp) return MMD_ERR_NOMEM;
         double mSH = 0, mTH = 0, mES = 0;
-        for (size_t k = 0; k < secs.n; k++) { ws[k] = tl_wrap(a, secs.v[k], SW); mSH = fmax(mSH, tl_vh(ws[k], P)); }
+        for (size_t k = 0; k < secs.n; k++) { ws[k] = dg_wrap(a, secs.v[k], 16, SW); mSH = fmax(mSH, tl_vh(ws[k], P)); }
         for (size_t i = 0; i < per.n; i++) {
-            wp[i] = tl_wrap(a, per.v[i].name, NW);
+            wp[i] = dg_wrap(a, per.v[i].name, 16, NW);
             hp[i] = tl_vh(wp[i], P);
             mTH = fmax(mTH, hp[i]);
             double l = 0;
             for (uint32_t k = 0; k < per.v[i].ne; k++) {
                 size_t e = per.v[i].e0 + k;
-                wev[e] = tl_wrap(a, ev.v[e], EWv);
+                wev[e] = dg_wrap(a, ev.v[e], 16, EWv);
                 eh[e] = tl_vh(wev[e], P);
                 l += eh[e] + (k ? 10 : 0);
             }
@@ -187,20 +183,20 @@ DIAG_FN(timeline_render) {
     if (!wper || !wsec || !ph || !sh || !cnt) return MMD_ERR_NOMEM;
     double maxSH = 0, maxTH = 0, maxELL = 0;
     for (size_t k = 0; k < secs.n; k++) {
-        wsec[k] = tl_wrap(a, secs.v[k], 150);
+        wsec[k] = dg_wrap(a, secs.v[k], 16, 150);
         sh[k] = tl_vh(wsec[k], 20);
         if (sh[k] + 20 > maxSH) maxSH = sh[k] + 20;
         cnt[k] = 0;
     }
     for (size_t i = 0; i < per.n; i++) {
         if (secs.n) cnt[per.v[i].sec]++;
-        wper[i] = tl_wrap(a, per.v[i].name, 150);
+        wper[i] = dg_wrap(a, per.v[i].name, 16, 150);
         ph[i] = tl_vh(wper[i], 20);
         if (ph[i] + 20 > maxTH) maxTH = ph[i] + 20;
         double l = 0;
         for (uint32_t k = 0; k < per.v[i].ne; k++) {
             size_t e = per.v[i].e0 + k;
-            wev[e] = tl_wrap(a, ev.v[e], 150);
+            wev[e] = dg_wrap(a, ev.v[e], 16, 150);
             eh[e] = tl_vh(wev[e], 20);
             l += eh[e] + (k ? 10 : 0);
         }
